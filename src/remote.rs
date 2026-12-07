@@ -18,11 +18,52 @@ const MAX_BYTES: u64 = 4 << 20;
 
 /// Whether `url` is an absolute HTTP(S) URL the fetch channel accepts.
 pub fn valid_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &url[7..]
+    } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &url[8..]
+    } else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) if !userinfo.is_empty() => hp,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((addr, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !valid_port_suffix(after_close) {
+            return false;
+        }
+        return !addr.is_empty() && addr.parse::<std::net::Ipv6Addr>().is_ok();
+    } else if let Some((h, port_str)) = host_port.split_once(':') {
+        if !port_str.parse::<u16>().is_ok_and(|p| p != 0) {
+            return false;
+        }
+        h
+    } else {
+        host_port
+    };
     !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn valid_port_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    suffix
+        .strip_prefix(':')
+        .is_some_and(|port| port.parse::<u16>().is_ok_and(|p| p != 0))
 }
 
 pub fn interval_label(secs: u64) -> Cow<'static, str> {
@@ -53,10 +94,31 @@ mod tests {
 
     #[test]
     fn url_validation() {
-        for url in ["https://example.com/hosts", "http://a/b?c", "https://host:8080/x#y"] {
+        for url in [
+            "https://example.com/hosts",
+            "HTTPS://example.com/hosts",
+            "http://a/b?c",
+            "https://host:8080/x#y",
+            "https://[::1]:8443/hosts",
+            "https://user:pass@example.com/hosts",
+        ] {
             assert!(valid_url(url), "{url}");
         }
-        for url in ["", "example.com/hosts", "ftp://a/b", "https://", "http:///x", "file:///etc/hosts"] {
+        for url in [
+            "",
+            "example.com/hosts",
+            "ftp://a/b",
+            "https://",
+            "http:///x",
+            "file:///etc/hosts",
+            "https://example.com /hosts",
+            "https://example.com\n/hosts",
+            "https://example.com:",
+            "https://example.com:0/x",
+            "https://@example.com/x",
+            "https://[::1/x",
+            "https://example..com/x",
+        ] {
             assert!(!valid_url(url), "{url}");
         }
     }
@@ -65,6 +127,12 @@ mod tests {
     fn intervals_match_upstream() {
         assert_eq!(INTERVALS, [0, 60, 300, 900, 3600, 86400, 604800]);
         assert_eq!(interval_label(0), t!("refresh_never"));
+        assert_eq!(interval_label(60), t!("refresh_1m"));
+        assert_eq!(interval_label(300), t!("refresh_5m"));
+        assert_eq!(interval_label(900), t!("refresh_15m"));
+        assert_eq!(interval_label(3600), t!("refresh_1h"));
+        assert_eq!(interval_label(86400), t!("refresh_1d"));
+        assert_eq!(interval_label(604800), t!("refresh_1w"));
         assert_eq!(interval_label(123), t!("refresh_secs", count = 123));
     }
 }

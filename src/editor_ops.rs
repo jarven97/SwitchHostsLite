@@ -21,10 +21,20 @@ fn line_end(text: &str, pos: usize) -> usize {
     text[pos..].find('\n').map_or(text.len(), |i| pos + i)
 }
 
-/// Order and clamp `selection` to the text.
+/// Snap a byte offset down to the nearest UTF-8 character boundary.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Order and clamp `selection` to the text on valid UTF-8 character boundaries.
 fn clamp(text: &str, selection: &Range<usize>) -> Range<usize> {
-    let end = selection.start.max(selection.end).min(text.len());
-    selection.start.min(selection.end).min(end)..end
+    let end = floor_char_boundary(text, selection.start.max(selection.end));
+    let start = floor_char_boundary(text, selection.start.min(selection.end)).min(end);
+    start..end
 }
 
 /// The lines touched by `selection` as `start..end`, `end` excluding the
@@ -429,5 +439,17 @@ mod tests {
     fn delete_multibyte_line() {
         let (out, sel) = run(delete_line, "中\n文\n", 4..4).unwrap();
         assert_eq!((out.as_str(), sel), ("中\n", 4..4));
+    }
+
+    #[test]
+    fn mid_codepoint_offsets_clamp_safely() {
+        // '中' occupies bytes 0..3; offsets 1 and 2 are inside the character.
+        let text = "中\n文\n";
+        let (out, _) = run(toggle_comment, text, 1..2).unwrap();
+        assert_eq!(out, "# 中\n文\n");
+        let (out, _) = run(move_line_down, text, 2..2).unwrap();
+        assert_eq!(out, "文\n中\n");
+        let (out, _) = run(delete_line, text, 1..2).unwrap();
+        assert_eq!(out, "文\n");
     }
 }

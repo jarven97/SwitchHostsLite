@@ -13,6 +13,8 @@ use gpui_kit::{App, SharedString};
 
 use crate::store::data_dir;
 
+const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
+
 macro_rules! bundled {
     ($($file:literal),* $(,)?) => {
         &[$(($file, include_str!(concat!("../assets/themes/", $file)))),*]
@@ -74,7 +76,11 @@ fn user_theme_files(dir: &Path) -> Vec<(PathBuf, String)> {
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= MAX_THEME_BYTES)
+        })
         .collect();
     paths.sort();
     paths
@@ -174,11 +180,17 @@ mod tests {
     #[test]
     fn reads_only_json_files_and_tolerates_a_missing_dir() {
         let dir = std::env::temp_dir().join(format!("shl-themes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         assert!(user_theme_files(&dir).is_empty());
         fs::create_dir_all(dir.join("nested.json")).unwrap();
         fs::write(dir.join("b.json"), "{}").unwrap();
         fs::write(dir.join("a.JSON"), "x").unwrap();
         fs::write(dir.join("notes.txt"), "").unwrap();
+        // Oversized files and symlinks must be skipped.
+        fs::write(dir.join("huge.json"), vec![b' '; MAX_THEME_BYTES as usize + 1]).unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.join("b.json"), dir.join("link.json"));
+
         let files: Vec<_> = user_theme_files(&dir)
             .into_iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())

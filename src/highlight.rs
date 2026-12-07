@@ -47,7 +47,7 @@ impl Token {
         }
     }
 
-    fn style(self, resolver: &dyn HighlightStyleResolver) -> HighlightStyle {
+    fn style(self, resolver: &dyn HighlightStyleResolver, danger: Option<Hsla>) -> HighlightStyle {
         let dark = DARK.load(Ordering::Relaxed);
         let style = match self {
             Token::Comment => resolver.style("comment"),
@@ -55,9 +55,12 @@ impl Token {
             Token::Invalid => None,
         };
         style.unwrap_or_else(|| {
-            let danger = (self == Token::Invalid).then(|| DANGER.lock().ok().and_then(|c| *c)).flatten();
+            let color = (self == Token::Invalid)
+                .then_some(danger)
+                .flatten()
+                .unwrap_or_else(|| self.fallback(dark));
             HighlightStyle {
-                color: Some(danger.unwrap_or_else(|| self.fallback(dark))),
+                color: Some(color),
                 ..Default::default()
             }
         })
@@ -170,6 +173,7 @@ impl InputHighlighter for HostsHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let danger = DANGER.lock().ok().and_then(|c| *c);
         let mut out = Vec::new();
         let mut cursor = range.start;
         let first = self.tokens.partition_point(|(r, _)| r.end <= range.start);
@@ -182,7 +186,7 @@ impl InputHighlighter for HostsHighlighter {
             if start > cursor {
                 out.push((cursor..start, HighlightStyle::default()));
             }
-            out.push((start..end, token.style(resolver)));
+            out.push((start..end, token.style(resolver, danger)));
             cursor = end;
         }
         if cursor < range.end {
@@ -259,5 +263,40 @@ mod tests {
             assert!(token.fallback(false).l <= 0.5, "{token:?}");
             assert!(token.fallback(true).l >= 0.6, "{token:?}");
         }
+    }
+
+    #[test]
+    fn styles_and_tokenization_handle_crlf_tabs_and_multibyte() {
+        struct EmptyResolver;
+        impl HighlightStyleResolver for EmptyResolver {
+            fn style(&self, _name: &str) -> Option<HighlightStyle> {
+                None
+            }
+        }
+
+        let text = "\t127.0.0.1 测试\r\nbad # 中文注释\r\n";
+        let tokens = tokenize(text);
+        let slices: Vec<_> = tokens.iter().map(|(r, k)| (&text[r.clone()], *k)).collect();
+        assert_eq!(
+            slices,
+            vec![
+                ("127.0.0.1", Token::Ip),
+                ("bad", Token::Invalid),
+                ("# 中文注释", Token::Comment),
+            ]
+        );
+
+        let highlighter = HostsHighlighter { tokens, synced: true };
+        let range = 1..text.len() - 2;
+        let styled = highlighter.styles(&range, &EmptyResolver);
+        assert!(!styled.is_empty());
+        assert_eq!(styled.first().unwrap().0.start, range.start);
+        assert_eq!(styled.last().unwrap().0.end, range.end);
+
+        let danger = hsla(0.1, 0.8, 0.5, 1.);
+        assert_eq!(
+            Token::Invalid.style(&EmptyResolver, Some(danger)).color,
+            Some(danger)
+        );
     }
 }

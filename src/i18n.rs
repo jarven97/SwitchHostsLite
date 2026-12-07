@@ -301,4 +301,16 @@ mod tests {
             assert_eq!(Lang::from_locale(lang.locale()), lang);
         }
     }
+
+    #[test]
+    fn error_text_and_native_names_work() {
+        assert_eq!(Lang::ZhCn.native_name(), "简体中文");
+        assert_eq!(Lang::ZhTw.native_name(), "繁體中文");
+        assert_eq!(Lang::En.native_name(), "English");
+
+        let plain = anyhow::anyhow!("plain failure");
+        assert_eq!(error_text(&plain), "plain failure");
+        let localized: anyhow::Error = LocalizedError::new("err_too_deep").into();
+        assert!(!error_text(&localized).is_empty());
+    }
 }
