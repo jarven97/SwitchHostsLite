@@ -62,7 +62,22 @@ pub fn compose(profile: &BrowserProfile, accent: [u8; 3], path: &Path) -> Option
             canvas
         }
     };
-    write_png(path, &canvas)
+    let png = encode_png(&canvas)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::write(path, &png).ok()?;
+    let _ = std::fs::write(path.with_extension("ico"), ico(&png, 0, 0, 32));
+    Some(())
+}
+
+/// Encode an RGBA canvas as PNG bytes.
+fn encode_png(canvas: &RgbaImage) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(canvas.clone())
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 /// Encode an RGBA canvas as PNG on disk, creating its directory.
@@ -70,10 +85,23 @@ pub(crate) fn write_png(path: &Path, canvas: &RgbaImage) -> Option<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    let file = std::fs::File::create(path).ok()?;
-    image::DynamicImage::ImageRgba8(canvas.clone())
-        .write_to(std::io::BufWriter::new(file), image::ImageFormat::Png)
-        .ok()
+    let png = encode_png(canvas)?;
+    std::fs::write(path, png).ok()
+}
+
+/// Write a Windows `.ico` file wrapping an existing 256px PNG when absent.
+pub(crate) fn ensure_ico(png_path: &Path, ico_path: &Path) -> Option<()> {
+    if ico_path.exists() {
+        return Some(());
+    }
+    let png = std::fs::read(png_path).ok()?;
+    if png.is_empty() {
+        return None;
+    }
+    if let Some(parent) = ico_path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::write(ico_path, ico(&png, 0, 0, 32)).ok()
 }
 
 /// Scale a picture to fit the 256 px square, centred on transparency.
@@ -110,7 +138,7 @@ fn exe_icon(exe: &Path) -> Option<RgbaImage> {
 }
 
 /// Wrap raw icon image data in a one-entry ICO container.
-fn ico(data: &[u8], width: u8, height: u8, bpp: u16) -> Vec<u8> {
+pub(crate) fn ico(data: &[u8], width: u8, height: u8, bpp: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(22 + data.len());
     out.extend_from_slice(&[0, 0, 1, 0]); // reserved, type: icon
     out.extend_from_slice(&1u16.to_le_bytes()); // one entry

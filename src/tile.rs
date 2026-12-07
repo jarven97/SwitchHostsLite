@@ -15,6 +15,11 @@ pub fn tile_path(id: &str) -> PathBuf {
     store::data_dir().join("profile-tiles").join(format!("{id}.png"))
 }
 
+/// Windows ICO sidecar of [`tile_path`] used for taskbar relaunch properties.
+pub fn ico_path(id: &str) -> PathBuf {
+    store::data_dir().join("profile-tiles").join(format!("{id}.ico"))
+}
+
 /// The badge-less icon the previous layout cached next to the mark; deleting it
 /// on sight keeps the cache directory from carrying two pictures per profile.
 fn legacy_icon_path(id: &str) -> PathBuf {
@@ -30,6 +35,7 @@ pub fn image_path(id: &str) -> PathBuf {
 
 pub fn remove(id: &str) {
     let _ = std::fs::remove_file(tile_path(id));
+    let _ = std::fs::remove_file(ico_path(id));
     let _ = std::fs::remove_file(legacy_icon_path(id));
 }
 
@@ -73,6 +79,8 @@ pub fn ensure(profile: &BrowserProfile) -> Option<PathBuf> {
     {
         let path = tile_path(&profile.id);
         if path.exists() {
+            #[cfg(windows)]
+            let _ = crate::winicon::ensure_ico(&path, &ico_path(&profile.id));
             return Some(path);
         }
         if let Some(parent) = path.parent() {
@@ -305,6 +313,13 @@ mod tests {
     fn tile_path_is_per_profile_under_data_dir() {
         let path = tile_path("p1");
         assert!(path.ends_with("profile-tiles/p1.png"));
+        assert!(path.starts_with(store::data_dir()));
+    }
+
+    #[test]
+    fn ico_path_is_per_profile_under_data_dir() {
+        let path = ico_path("p1");
+        assert!(path.ends_with("profile-tiles/p1.ico"));
         assert!(path.starts_with(store::data_dir()));
     }
 
