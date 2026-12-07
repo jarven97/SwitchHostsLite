@@ -6,8 +6,10 @@ use rust_i18n::t;
 
 use super::{Selection, SwitchHostsApp};
 use crate::browser::BrowserProfile;
-use crate::i18n::error_text;
+use crate::i18n::{LocalizedError, error_text};
 use crate::store::{self, Item};
+
+const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 impl SwitchHostsApp {
     /// Export in a layout SwitchHosts can import.
@@ -17,11 +19,19 @@ impl SwitchHostsApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let name = format!("swh_data_{}.json", chrono::Local::now().format("%Y%m%d_%H%M%S"));
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
-        cx.spawn_in(window, async move |this, cx| {
+        let payload = store::prepare_export(&self.store);
+        cx.spawn_in(window, async move |_this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;
             };
-            this.update_in(cx, |this, window, cx| match store::export(&this.store, &path) {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let value = payload?;
+                    store::write_json(&path, &value)
+                })
+                .await;
+            cx.update(|window, cx| match result {
                 Ok(()) => window.push_notification(Notification::success(t!("export_done")), cx),
                 Err(err) => {
                     let message = t!("export_failed", error = error_text(&err));
@@ -48,9 +58,19 @@ impl SwitchHostsApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let result = std::fs::read_to_string(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|text| store::import(&text));
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = std::fs::metadata(&path)?;
+                    if meta.len() > MAX_IMPORT_BYTES {
+                        return Err(LocalizedError::new("err_invalid_backup")
+                            .detail("file too large")
+                            .into());
+                    }
+                    let text = std::fs::read_to_string(&path)?;
+                    store::import(&text)
+                })
+                .await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((items, multi, profiles)) => this.confirm_import(items, multi, profiles, window, cx),
                 Err(err) => {
