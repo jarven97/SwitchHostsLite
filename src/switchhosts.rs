@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::browser::BrowserProfile;
+use crate::browser::{BrowserKind, BrowserProfile, ProfileMode};
 use crate::i18n::LocalizedError;
 use crate::store::{FolderMode, Item, ItemKind, Store, new_id};
 
@@ -50,7 +51,7 @@ pub fn multi_select(value: &Value) -> Option<bool> {
 pub fn parse(value: &Value) -> Result<(Vec<Item>, Option<Vec<BrowserProfile>>)> {
     let mut contents = HashMap::new();
     let keep_on = value[LITE_KEY].is_object();
-    let (nodes, version) = if value["format"] == "switchhosts-backup" {
+    let (nodes, version): (&[Value], u8) = if value["format"] == "switchhosts-backup" {
         if value.get("schemaVersion").is_some_and(|v| v != 1)
             || value["manifest"]
                 .get("schemaVersion")
@@ -66,14 +67,14 @@ pub fn parse(value: &Value) -> Result<(Vec<Item>, Option<Vec<BrowserProfile>>)> 
                 contents.insert(id.clone(), content.as_str().unwrap_or_default().to_string());
             }
         }
-        (root.clone(), 5)
+        (root.as_slice(), 5)
     } else {
         match value["version"][0].as_u64() {
             Some(3) => {
                 let Some(list) = value["list"].as_array() else {
                     return Err(incomplete("list"));
                 };
-                (list.clone(), 3)
+                (list.as_slice(), 3)
             }
             Some(4) => {
                 let Some(tree) = value.pointer("/data/list/tree").and_then(Value::as_array) else {
@@ -97,7 +98,7 @@ pub fn parse(value: &Value) -> Result<(Vec<Item>, Option<Vec<BrowserProfile>>)> 
                     }
                     None => {}
                 }
-                (tree.clone(), 4)
+                (tree.as_slice(), 4)
             }
             Some(n) if n > 4 => fail!("err_newer_backup"),
             _ => fail!("err_unknown_format"),
@@ -110,7 +111,7 @@ pub fn parse(value: &Value) -> Result<(Vec<Item>, Option<Vec<BrowserProfile>>)> 
         keep_on,
     };
     let mut ids = HashMap::new();
-    let mut items = convert(&nodes, &source, &mut ids, 0)?;
+    let mut items = convert(nodes, &source, &mut ids, 0)?;
     remap_includes(&mut items, &ids);
     if items.is_empty() {
         fail!("err_empty_backup");
@@ -249,7 +250,7 @@ fn parse_profiles(value: &Value, ids: &HashMap<String, String>) -> Option<Vec<Br
     Some(
         profiles
             .iter()
-            .filter_map(|v| serde_json::from_value::<BrowserProfile>(v.clone()).ok())
+            .filter_map(|v| BrowserProfile::deserialize(v).ok())
             .map(|mut profile| {
                 profile.id = new_id();
                 profile.switches = profile.switches.iter().filter_map(|id| ids.get(id).cloned()).collect();
@@ -264,8 +265,24 @@ fn parse_profiles(value: &Value, ids: &HashMap<String, String>) -> Option<Vec<Br
     )
 }
 
+#[derive(Serialize)]
+struct ExportProfile<'a> {
+    id: &'a str,
+    name: &'a str,
+    browser: BrowserKind,
+    mode: ProfileMode,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    path: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    switches: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    collapsed: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tile_color: Option<[u8; 3]>,
+}
+
 /// Serialize the store as a SwitchHosts v4 backup, with every switch as is.
-pub fn export_v4(store: &Store) -> Value {
+pub fn export_v4(store: &Store) -> Result<Value> {
     let mut hosts = Vec::new();
     let tree: Vec<Value> = store
         .items
@@ -294,16 +311,20 @@ pub fn export_v4(store: &Store) -> Value {
         .profiles
         .iter()
         .map(|profile| {
-            let mut clean = profile.clone();
-            clean.revs.clear();
-            clean.custom_image = false;
-            clean.last_synced_name = None;
-            clean.last_synced_color = None;
-            serde_json::to_value(&clean).unwrap_or_default()
+            serde_json::to_value(ExportProfile {
+                id: &profile.id,
+                name: &profile.name,
+                browser: profile.browser,
+                mode: profile.mode,
+                path: &profile.path,
+                switches: &profile.switches,
+                collapsed: &profile.collapsed,
+                tile_color: profile.tile_color,
+            })
         })
-        .collect();
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     backup[LITE_KEY] = json!({ "multi_select": store.multi_select, "profiles": profiles });
-    backup
+    Ok(backup)
 }
 
 fn node_v4(item: &Item, hosts: &mut Vec<Value>) -> Value {
@@ -433,7 +454,7 @@ mod tests {
             multi_select: true,
         };
 
-        let exported = export_v4(&store);
+        let exported = export_v4(&store).unwrap();
         let tree = &exported["data"]["list"]["tree"];
         assert_eq!(tree[0]["on"], false);
         assert_eq!(tree[0]["folder_mode"], 1);
@@ -456,5 +477,48 @@ mod tests {
         foreign.as_object_mut().unwrap().remove(LITE_KEY);
         let items = parse(&foreign).unwrap().0;
         assert!(!items[0].children[0].on && !items[1].on);
+    }
+
+    #[test]
+    fn is_backup_and_v5_sys_and_error_branches() {
+        assert!(is_backup(&json!({"format": "switchhosts-backup"})));
+        assert!(is_backup(&json!({"version": [4]})));
+        assert!(!is_backup(&json!({"app": "SwitchHostsLite"})));
+
+        let v5_sys = json!({
+            "format": "switchhosts-backup",
+            "schemaVersion": 1,
+            "manifest": {"root": [
+                {"id": "sys", "type": "local", "isSys": true},
+                {"id": "a", "type": "local", "title": "A"}
+            ]},
+            "entries": {"a": "127.0.0.1 a"}
+        });
+        let items = parse(&v5_sys).unwrap().0;
+        assert_eq!(titles(&items), ["A"]);
+
+        let has_key = |val: Value, expected: &str| {
+            let err = parse(&val).unwrap_err();
+            let loc = err.downcast_ref::<LocalizedError>().unwrap();
+            assert!(format!("{loc:?}").contains(expected), "{loc:?}");
+        };
+        has_key(
+            json!({"version":[3],"list":[{"id":"dup","content":""},{"id":"dup","content":""}]}),
+            "err_duplicate_id",
+        );
+        has_key(json!({"version":[3],"list":[{"id":"","content":""}]}), "err_invalid_id");
+        has_key(json!({"version":[3],"list":[{"id":"a","type":"weird"}]}), "err_unknown_type");
+        has_key(json!({"version":[3],"list":[{"id":"0","content":""}]}), "err_empty_backup");
+        has_key(
+            json!({"format":"switchhosts-backup","schemaVersion":2,"manifest":{"root":[]}}),
+            "err_newer_backup",
+        );
+        has_key(json!({"unrelated": true}), "err_unknown_format");
+
+        let mut deep = json!({"id": "leaf", "content": ""});
+        for i in 0..=(MAX_DEPTH + 1) {
+            deep = json!({"id": format!("f{i}"), "where": "folder", "children": [deep]});
+        }
+        has_key(json!({"version":[3],"list":[deep]}), "err_too_deep");
     }
 }
