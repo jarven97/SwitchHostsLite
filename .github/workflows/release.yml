@@ -1,6 +1,12 @@
 name: Release
 
 # Push a tag matching the version in Cargo.toml, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
+# Two independent platform lanes:
+#   - macOS:   quality-macos   -> build-macos   (aarch64, x86_64)
+#   - Windows: quality-windows -> build-windows (x86_64, aarch64)
+# Each platform starts packaging as soon as its own tests & clippy pass (without waiting
+# for the other OS), and `release` publishes latest.json, SHA256SUMS.txt, and the GitHub
+# Release once both lanes complete.
 on:
   push:
     tags: ["v*"]
@@ -19,7 +25,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "16777216"
   TAG: ${{ inputs.tag || github.ref_name }}
+  SHL_UPDATE_REPO: ${{ github.repository }}
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: "false"
 
 jobs:
   prepare:
@@ -35,16 +48,54 @@ jobs:
       - name: Tag matches Cargo.toml
         id: version
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [[ "$TAG" != "v$version" ]]; then
+          version="$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
+          PY
+          )"
+          if [[ -z "$version" || "$TAG" != "v$version" ]]; then
             echo "::error::Tag $TAG does not match the Cargo.toml version $version (expected v$version)"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  build:
+  quality-macos:
+    name: Tests, clippy and release scripts (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup component add clippy --toolchain "$channel"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          cache-on-failure: true
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --no-deps --locked --all-targets -- -D warnings
+      - name: Validate release scripts
+        shell: bash
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          cache="$(mktemp -d)"
+          trap 'rm -rf "$cache"' EXIT
+          export PYTHONPYCACHEPREFIX="$cache"
+          python3 -m py_compile scripts/*.py
+          python3 scripts/test-release-packaging.py
+
+  build-macos:
     name: Build ${{ matrix.key }}
-    needs: prepare
+    needs: [prepare, quality-macos]
     strategy:
       fail-fast: false
       matrix:
@@ -52,11 +103,89 @@ jobs:
           # macos-latest, the same label as SwitchHosts. Intel is cross-compiled
           # because Intel runners are retired.
           - key: macos-aarch64
-            os: macos-latest
             target: aarch64-apple-darwin
           - key: macos-x86_64
-            os: macos-latest
             target: x86_64-apple-darwin
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NAME: SwitchHostsLite-${{ needs.prepare.outputs.version }}-${{ matrix.key }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install pinned Rust toolchain and target
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup target add "${{ matrix.target }}" --toolchain "$channel"
+          rustc --version
+          rustup target list --installed --toolchain "$channel"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Bundle and package macOS
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          scripts/bundle-macos.sh --target "${{ matrix.target }}" --out dist
+          scripts/package-macos.sh --app "dist/SwitchHosts Lite.app" --out out --name "$NAME"
+          test -s "out/$NAME.zip"
+          test -s "out/$NAME.dmg"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.key }}
+          path: |
+            out/*.zip
+            out/*.dmg
+          if-no-files-found: error
+
+  quality-windows:
+    name: Tests and clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup component add clippy --toolchain "$channel"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          cache-on-failure: true
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --no-deps --locked --all-targets -- -D warnings
+
+  build-windows:
+    name: Build ${{ matrix.key }}
+    needs: [prepare, quality-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - key: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -65,139 +194,57 @@ jobs:
             os: windows-latest
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      NAME: SwitchHostsLite-${{ needs.prepare.outputs.version }}-${{ matrix.key }}
-      # The updater checks the releases of the repository it was built from.
-      SHL_UPDATE_REPO: ${{ github.repository }}
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
       run:
         shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NAME: SwitchHostsLite-${{ needs.prepare.outputs.version }}-${{ matrix.key }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - name: Toolchain
+      - name: Install pinned Rust toolchain and target
         run: |
-          rustup toolchain install
-          rustup target add ${{ matrix.target }}
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup target add "${{ matrix.target }}" --toolchain "$channel"
           rustc --version
+          rustup target list --installed --toolchain "$channel"
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: switchhostslite
           key: ${{ matrix.target }}
+          cache-on-failure: true
 
-      - name: Build
-        if: runner.os != 'macOS'
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build Windows release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
 
       # The windows-latest image no longer ships NSIS; Chocolatey's shim puts
       # makensis on PATH.
       - name: Install NSIS
-        if: runner.os == 'Windows'
         run: choco install nsis -y --no-progress
 
-      # ---- macOS ---------------------------------------------------------
-      - name: Bundle app
-        if: runner.os == 'macOS'
-        run: scripts/bundle-macos.sh --target ${{ matrix.target }} --out dist
-
-      # Optional: sign with a Developer ID and notarize so Gatekeeper accepts
-      # the app without the right-click > Open step. Needs these secrets:
-      #   MACOS_CERTIFICATE (base64 .p12), MACOS_CERTIFICATE_PASSWORD,
-      #   MACOS_SIGNING_IDENTITY ("Developer ID Application: …"),
-      #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD (app-specific password).
-      # - name: Sign and notarize
-      #   if: runner.os == 'macOS'
-      #   env:
-      #     MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-      #     MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-      #     MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-      #     APPLE_ID: ${{ secrets.APPLE_ID }}
-      #     APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      #     APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      #   run: |
-      #     keychain="$RUNNER_TEMP/build.keychain"
-      #     security create-keychain -p ci "$keychain"
-      #     security default-keychain -s "$keychain"
-      #     security unlock-keychain -p ci "$keychain"
-      #     echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-      #     security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-      #     security set-key-partition-list -S apple-tool:,apple: -s -k ci "$keychain"
-      #     codesign --force --deep --options runtime --timestamp -s "$MACOS_SIGNING_IDENTITY" "dist/SwitchHosts Lite.app"
-      #     ditto -c -k --keepParent "dist/SwitchHosts Lite.app" "$RUNNER_TEMP/notarize.zip"
-      #     xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
-      #     xcrun stapler staple "dist/SwitchHosts Lite.app"
-
-      - name: Package macOS
-        if: runner.os == 'macOS'
+      - name: Package Windows
         run: |
-          mkdir -p out
-          ditto -c -k --zlibCompressionLevel 9 --keepParent "dist/SwitchHosts Lite.app" "out/$NAME.zip"
-          staging="$(mktemp -d)"
-          cp -R "dist/SwitchHosts Lite.app" "$staging/"
-          ln -s /Applications "$staging/Applications"
-          # hdiutil occasionally fails with "Resource busy" on CI runners.
-          # ULMO (lzma) needs macOS 10.15+ to open and is a third smaller than UDZO.
-          for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "SwitchHosts Lite" -srcfolder "$staging" -ov -format ULMO "out/$NAME.dmg"; then
-              break
-            fi
-            [[ $attempt == 5 ]] && exit 1
-            sleep 5
-          done
-
-      # ---- Windows -------------------------------------------------------
-      # Optional: Authenticode signing so SmartScreen warns less. Needs
-      # WINDOWS_CERTIFICATE (base64 .pfx) and WINDOWS_CERTIFICATE_PASSWORD.
-      # - name: Sign exe
-      #   if: runner.os == 'Windows'
-      #   shell: pwsh
-      #   env:
-      #     WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      #     WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-      #   run: |
-      #     $pfx = "$env:RUNNER_TEMP\cert.pfx"
-      #     [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-      #     $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
-      #     & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\${{ matrix.target }}\release\switch-hosts-lite.exe"
-
-      - name: Build Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # Chocolatey's NSIS package installs outside its shim directory, so
-          # makensis is not on the PATH of later steps.
-          $makensis = Get-Command makensis -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Source
-          if (-not $makensis) {
-            $makensis = @(
-              "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
-              "$env:ProgramFiles\NSIS\makensis.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $makensis) { throw "makensis.exe not found after installing NSIS" }
-
-          # NSIS resolves relative paths against the script's directory, so
-          # every path is absolute here.
-          New-Item -ItemType Directory -Force out | Out-Null
-          & $makensis -DVERSION="$env:VERSION" `
-            -DAPP_SRC="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\switch-hosts-lite.exe" `
-            -DAPP_ICON="$env:GITHUB_WORKSPACE\assets\icon.ico" `
-            -DOUT_FILE="$env:GITHUB_WORKSPACE\out\$env:NAME-setup.exe" `
-            "$env:GITHUB_WORKSPACE\scripts\windows\installer.nsi"
+          scripts/bundle-windows.sh \
+            --bin "target/${{ matrix.target }}/release/switch-hosts-lite.exe" \
+            --target "${{ matrix.target }}" \
+            --out dist/windows --setup-out out --require-installer
+          test -s "out/$NAME-setup.exe"
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.key }}
-          path: out/*
+          path: out/*.exe
           if-no-files-found: error
 
   release:
     name: Publish release
-    needs: [prepare, build]
+    needs: [prepare, build-macos, build-windows]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -241,10 +288,38 @@ jobs:
           fi
           cat notes.md
 
-      - name: latest.json and SHA256SUMS.txt
+      - name: Write and verify latest.json and SHA256SUMS.txt
         run: |
           python3 scripts/release-manifest.py --dir dist --version "$VERSION" --tag "$TAG" \
             --repo "${{ github.repository }}" --notes-file notes.md
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          version = os.environ["VERSION"]
+          expected = {
+              "macos-aarch64": "macos-aarch64.zip",
+              "macos-aarch64-dmg": "macos-aarch64.dmg",
+              "macos-x86_64": "macos-x86_64.zip",
+              "macos-x86_64-dmg": "macos-x86_64.dmg",
+              "windows-x86_64": "windows-x86_64-setup.exe",
+              "windows-aarch64": "windows-aarch64-setup.exe",
+          }
+          directory = pathlib.Path("dist")
+          assets = json.loads((directory / "latest.json").read_text())["assets"]
+          if set(assets) != set(expected):
+              raise SystemExit(f"incomplete release keys: {sorted(assets)}")
+          for key, suffix in expected.items():
+              name = f"SwitchHostsLite-{version}-{suffix}"
+              path = directory / name
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"missing or empty release asset: {name}")
+              asset = assets[key]
+              if not asset["url"].endswith("/" + name) or asset["size"] != path.stat().st_size:
+                  raise SystemExit(f"bad manifest entry: {key}")
+              with path.open("rb") as stream:
+                  checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+              if asset["sha256"] != checksum:
+                  raise SystemExit(f"bad checksum: {name}")
+          PY
           cat dist/latest.json dist/SHA256SUMS.txt
           ls -l dist
 

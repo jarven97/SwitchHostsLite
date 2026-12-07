@@ -15,10 +15,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "16777216"
+  SHL_UPDATE_REPO: ${{ github.repository }}
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: "false"
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test and clippy (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -28,17 +34,38 @@ jobs:
       - uses: actions/checkout@v7
 
       # Installs the toolchain pinned in rust-toolchain.toml.
-      - name: Toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install
-          rustup component add clippy
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup component add clippy --toolchain "$channel"
           rustc --version
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          cache-on-failure: true
 
       - name: Test
         run: cargo test --locked
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --no-deps --locked --all-targets -- -D warnings
+
+  packaging:
+    name: Validate release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate shell syntax
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Validate and test Python scripts
+        run: |
+          cache="$(mktemp -d)"
+          trap 'rm -rf "$cache"' EXIT
+          export PYTHONPYCACHEPREFIX="$cache"
+          python3 -m py_compile scripts/*.py
+          python3 scripts/test-release-packaging.py

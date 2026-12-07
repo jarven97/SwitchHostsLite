@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """Write latest.json and SHA256SUMS.txt for the release assets in a directory.
 
-The app's updater downloads latest.json from the latest release and picks the
-file for its platform (`<os>-<arch>`, e.g. macos-aarch64) from `assets`: a
-.zip archive on macOS (kept for updaters old enough to install it themselves),
-the -setup.exe installer on Windows. macOS disk images get their own
-`<os>-<arch>-dmg` key, which current macOS updaters download for a manual
-install.
+Asset contract (all six keys are required unless --allow-partial is passed):
+  macos-aarch64 / macos-x86_64         -> ZIP fallback
+  macos-aarch64-dmg / macos-x86_64-dmg -> preferred macOS disk image
+  windows-x86_64 / windows-aarch64     -> NSIS setup.exe
 
 Usage:
   scripts/release-manifest.py --dir DIR --version 1.2.3 --repo owner/name \
-      [--tag v1.2.3] [--notes-file notes.md] [--base-url URL]
-
-Updater packages must be named SwitchHostsLite-<version>-<os>-<arch>.zip,
-SwitchHostsLite-<version>-<os>-<arch>.dmg or
-SwitchHostsLite-<version>-<os>-<arch>-setup.exe; other files only go into
-SHA256SUMS.txt. --base-url replaces the GitHub download URL, for testing
-against a local server.
+      [--tag v1.2.3] [--notes-file notes.md] [--base-url URL] [--allow-partial]
 """
+
+from __future__ import annotations
 
 import argparse
 import datetime
@@ -26,6 +20,33 @@ import json
 import pathlib
 import re
 import sys
+
+PACKAGE = re.compile(
+    r"^SwitchHostsLite-{version}-"
+    r"(?P<platform>macos-(?:aarch64|x86_64)|windows-(?:x86_64|aarch64))"
+    r"(?P<suffix>-setup|-dmg)?\.(?P<ext>zip|exe|dmg)$"
+)
+EXPECTED_KEYS = {
+    "macos-aarch64",
+    "macos-aarch64-dmg",
+    "macos-x86_64",
+    "macos-x86_64-dmg",
+    "windows-x86_64",
+    "windows-aarch64",
+}
+
+
+def asset_key(name: str, pattern: re.Pattern[str]) -> str | None:
+    match = pattern.match(name)
+    if match is None:
+        return None
+    platform = match["platform"]
+    suffix, extension = match["suffix"], match["ext"]
+    if platform.startswith("macos-"):
+        if suffix == "-dmg" or extension == "dmg":
+            return f"{platform}-dmg" if extension == "dmg" else None
+        return platform if extension == "zip" and suffix is None else None
+    return platform if suffix == "-setup" and extension == "exe" else None
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -37,35 +58,31 @@ def sha256(path: pathlib.Path) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", required=True, type=pathlib.Path)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--repo", required=True)
+    parser.add_argument("--repo", required=True, help="GitHub owner/repository")
     parser.add_argument("--tag")
     parser.add_argument("--notes-file", type=pathlib.Path)
-    parser.add_argument("--base-url")
+    parser.add_argument("--base-url", help="Override download URL, e.g. for a local test server")
+    parser.add_argument("--allow-partial", action="store_true", help="Allow fewer than all 6 release keys (for local testing)")
     args = parser.parse_args()
 
     tag = args.tag or f"v{args.version}"
     base_url = (args.base_url or f"https://github.com/{args.repo}/releases/download/{tag}").rstrip("/")
     notes = args.notes_file.read_text(encoding="utf-8").strip() if args.notes_file else ""
-    pattern = re.compile(
-        rf"^SwitchHostsLite-{re.escape(args.version)}-(?P<key>[a-z]+-[a-z0-9_]+?)(?:-setup)?\.(?P<ext>zip|exe|dmg)$"
-    )
+    pattern = re.compile(PACKAGE.pattern.format(version=re.escape(args.version)))
 
     files = sorted(
         p for p in args.dir.iterdir() if p.is_file() and p.name not in ("latest.json", "SHA256SUMS.txt")
     )
-    assets = {}
+    assets: dict[str, dict[str, object]] = {}
     for path in files:
-        match = pattern.match(path.name)
-        if not match:
+        key = asset_key(path.name, pattern)
+        if key is None:
             continue
-        key = match["key"]
-        if match["ext"] == "dmg":
-            key = f"{key}-dmg"
         if key in assets:
-            print(f"error: two packages for {key}", file=sys.stderr)
+            print(f"error: duplicate updater asset key {key}: {assets[key]['url']} and {path.name}", file=sys.stderr)
             return 1
         assets[key] = {
             "url": f"{base_url}/{path.name}",
@@ -75,6 +92,15 @@ def main() -> int:
     if not assets:
         print(f"error: no SwitchHostsLite-{args.version}-* packages in {args.dir}", file=sys.stderr)
         return 1
+    if not args.allow_partial:
+        missing = EXPECTED_KEYS - assets.keys()
+        if missing:
+            print(f"error: missing release asset keys: {', '.join(sorted(missing))}", file=sys.stderr)
+            return 1
+    empty = [path.name for path in files if path.stat().st_size == 0]
+    if empty:
+        print(f"error: empty release files: {', '.join(empty)}", file=sys.stderr)
+        return 1
 
     manifest = {
         "version": args.version,
@@ -82,9 +108,10 @@ def main() -> int:
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "assets": dict(sorted(assets.items())),
     }
-    (args.dir / "latest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest_path = args.dir / "latest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    sums = [f"{sha256(p)}  {p.name}" for p in files + [args.dir / "latest.json"]]
+    sums = [f"{sha256(p)}  {p.name}" for p in files + [manifest_path]]
     (args.dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
     for key, asset in manifest["assets"].items():
