@@ -37,4 +37,13 @@ mod tests {
         assert_eq!(fit_widths(600., Some(240.), Some(240.)), (Some(180.), Some(180.)));
         assert_eq!(fit_widths(1000., Some(100.), None), (Some(180.), None));
     }
+
+    #[test]
+    fn initial_width_and_single_panel_max_clamp_to_min_panel() {
+        assert_eq!(initial_width(0), MIN_PANEL);
+        assert_eq!(initial_width(120), MIN_PANEL);
+        assert_eq!(initial_width(300), 300.);
+        assert_eq!(max_width(1000., None), 1000. - ICON_BAR - BAND - MIN_MAIN);
+        assert_eq!(max_width(200., None), MIN_PANEL);
+    }
 }
