@@ -26,15 +26,6 @@
 !define APP_EXE "switch-hosts-lite.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwitchHostsLite"
 
-!ifdef VERSIONQUAD
-  VIProductVersion "${VERSIONQUAD}"
-  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
-  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Installer"
-  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
-  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
-  VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Apache-2.0"
-!endif
-
 Name "${APP_NAME}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\SwitchHostsLite"
@@ -60,6 +51,15 @@ Unicode true
 
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+!ifdef VERSIONQUAD
+  VIProductVersion "${VERSIONQUAD}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Installer"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Apache-2.0"
+!endif
 
 LangString APP_RUNNING ${LANG_ENGLISH} "SwitchHosts Lite is running and must be closed before continuing.$\r$\n$\r$\nYes: close it for me (settings are saved on exit).$\r$\nNo: I will close it myself, then retry.$\r$\nCancel: abort."
 LangString APP_RUNNING ${LANG_SIMPCHINESE} "SwitchHosts Lite 正在运行，继续前需要关闭。$\r$\n$\r$\n是：代为关闭（退出时自动保存设置）。$\r$\n否：我自己关闭，然后重试。$\r$\n取消：放弃。"
