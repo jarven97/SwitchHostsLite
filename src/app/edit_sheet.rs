@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -16,9 +17,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use super::{
-    Selection, SwitchHostsApp, display_title, folder_mode_label, kind_label, sheet_footer, sheet_width,
+use super::ui_helpers::{
+    display_title, folder_mode_label, form_section, kind_icon, kind_label, sheet_footer,
+    sheet_width,
 };
+use super::{Selection, SwitchHostsApp};
 use crate::remote;
 use crate::store::{FolderMode, Item, ItemKind};
 
@@ -37,22 +40,6 @@ pub(super) struct EditDraft {
     include: Vec<String>,
     parent_id: Option<String>,
     _subscription: Subscription,
-}
-
-fn kind_icon(kind: ItemKind) -> IconName {
-    match kind {
-        ItemKind::Local => IconName::FileText,
-        ItemKind::Remote => IconName::Globe,
-        ItemKind::Group => IconName::Layers,
-        ItemKind::Folder => IconName::Folder,
-    }
-}
-
-/// A labelled form block; callers append the control and any hints.
-fn field(label: impl Into<SharedString>, color: Hsla) -> Div {
-    v_flex()
-        .gap_2()
-        .child(div().text_sm().font_medium().text_color(color).child(label.into()))
 }
 
 impl SwitchHostsApp {
@@ -251,7 +238,7 @@ impl SwitchHostsApp {
                     kind_view.update(cx, |this, cx| this.update_draft(cx, |d| d.kind = picked));
                 }
             });
-        let type_field = field(t!("hosts_type"), fg).child(kinds).when(editing, |this| {
+        let type_field = form_section(t!("hosts_type"), fg).child(kinds).when(editing, |this| {
             this.child(
                 h_flex()
                     .gap_1()
@@ -266,15 +253,16 @@ impl SwitchHostsApp {
             ItemKind::Remote => Some(
                 v_flex()
                     .gap_5()
-                    .child(field(t!("remote_url"), fg).child(Input::new(&draft.url_input)))
+                    .child(form_section(t!("remote_url"), fg).child(Input::new(&draft.url_input)))
                     .child(
-                        field(t!("refresh_interval"), fg)
+                        form_section(t!("refresh_interval"), fg)
                             .child(Select::new(&draft.interval).menu_max_h(px(220.)).cursor_pointer()),
                     ),
             ),
-            ItemKind::Group => {
-                Some(field(t!("content"), fg).child(Self::render_include_picker(view, &draft.include, cx)))
-            }
+            ItemKind::Group => Some(
+                form_section(t!("content"), fg)
+                    .child(Self::render_include_picker(view, &draft.include, cx)),
+            ),
             ItemKind::Folder => {
                 let mode_view = view.clone();
                 let description = match draft.folder_mode {
@@ -283,7 +271,7 @@ impl SwitchHostsApp {
                     FolderMode::Multi => t!("choice_multi_effect"),
                 };
                 Some(
-                    field(t!("choice_mode"), fg)
+                    form_section(t!("choice_mode"), fg)
                         .child(
                             RadioGroup::horizontal("draft-folder-mode")
                                 .selected_index(FOLDER_MODES.iter().position(|m| *m == draft.folder_mode))
@@ -310,7 +298,7 @@ impl SwitchHostsApp {
             .pt_2()
             .pb_5()
             .child(type_field)
-            .child(field(t!("hosts_title"), fg).child(Input::new(&draft.title_input)))
+            .child(form_section(t!("hosts_title"), fg).child(Input::new(&draft.title_input)))
             .children(extra);
 
         let delete = draft.id.clone().map(|id| {
@@ -375,15 +363,18 @@ impl SwitchHostsApp {
                 .into_any_element();
         }
 
+        let include_set: HashSet<&str> = include.iter().map(String::as_str).collect();
+        let local_map: HashMap<&str, &str> =
+            locals.iter().map(|(id, title)| (id.as_str(), title.as_str())).collect();
         let available: Vec<(String, SharedString)> = locals
             .iter()
-            .filter(|(id, _)| !include.contains(id))
+            .filter(|(id, _)| !include_set.contains(id.as_str()))
             .map(|(id, title)| (id.clone(), display_title(title)))
             .collect();
         let chosen: Vec<(String, SharedString)> = include
             .iter()
             .filter_map(|id| {
-                let (_, title) = locals.iter().find(|(lid, _)| lid == id)?;
+                let title = local_map.get(id.as_str())?;
                 Some((id.clone(), display_title(title)))
             })
             .collect();

@@ -14,7 +14,8 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use super::tree_row::{self, RowState, list_row, no_drag};
-use super::{Selection, SwitchHostsApp, TrashRow, display_title, item_icon};
+use super::ui_helpers::{display_title, item_icon, menu_entry};
+use super::{Selection, SwitchHostsApp, TrashRow};
 use crate::store::{self, DropPosition, Item, ItemKind};
 
 /// How long a drag has to rest on a collapsed folder before it opens.
@@ -56,15 +57,6 @@ pub(super) struct DragState {
     /// Bumped whenever the target row changes, so only an uninterrupted
     /// hover opens a collapsed folder.
     hover_generation: u64,
-}
-
-fn menu_entry(
-    view: &Entity<SwitchHostsApp>,
-    label: impl Into<SharedString>,
-    f: impl Fn(&mut SwitchHostsApp, &mut Window, &mut Context<SwitchHostsApp>) + 'static,
-) -> PopupMenuItem {
-    let view = view.clone();
-    PopupMenuItem::new(label).on_click(move |_, window, cx| view.update(cx, |this, cx| f(this, window, cx)))
 }
 
 impl SwitchHostsApp {
@@ -393,10 +385,7 @@ impl SwitchHostsApp {
                                 this.store.purge(id);
                                 this.store.purge_profile(id);
                             }
-                            None => {
-                                this.store.trash.clear();
-                                this.store.trash_profiles.clear();
-                            }
+                            None => this.store.purge_all_trash(),
                         }
                         this.store_changed(window, cx);
                     });

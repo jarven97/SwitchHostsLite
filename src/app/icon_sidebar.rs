@@ -32,10 +32,10 @@ impl SwitchHostsApp {
         let trash = nav_button("nav-trash", IconName::Trash, t!("trashcan"))
             .selected(in_trash)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_trash_view(window, cx)));
-        let trash = if self.trash_rows().is_empty() {
-            trash.into_any_element()
-        } else {
+        let trash = if self.store.has_trash() {
             Badge::new().dot().color(danger).child(trash).into_any_element()
+        } else {
+            trash.into_any_element()
         };
 
         v_flex()

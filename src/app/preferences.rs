@@ -1,7 +1,7 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, StyledExt as _, Theme, ThemeMode, ThemeRegistry,
+    ActiveTheme as _, Disableable as _, IndexPath, Theme, ThemeMode, ThemeRegistry,
     WindowExt as _,
     button::{Toggle, ToggleGroup, ToggleVariants as _},
     checkbox::Checkbox,
@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use super::ui_helpers::form_section;
 use super::{SwitchHostsApp, TOP_BAR_HEIGHT};
 #[cfg(any(target_os = "macos", windows))]
 use crate::autostart;
@@ -124,12 +125,6 @@ fn language_label(language: LanguagePref) -> SharedString {
     language.lang().map_or_else(|| t!("follow_system").into(), |lang| lang.native_name().into())
 }
 
-fn section(label: impl Into<SharedString>, cx: &App) -> Div {
-    v_flex()
-        .gap_2()
-        .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(label.into()))
-}
-
 fn color_theme_field(label: impl Into<SharedString>, select: &ColorThemeSelect, cx: &App) -> Div {
     v_flex()
         .flex_1()
@@ -142,7 +137,11 @@ fn color_theme_field(label: impl Into<SharedString>, select: &ColorThemeSelect, 
 impl SwitchHostsApp {
     /// A searchable select of the color themes for `mode` that applies the
     /// picked one right away.
-    fn color_theme_select(mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) -> ColorThemeSelect {
+    fn color_theme_select(
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (ColorThemeSelect, Subscription) {
         let current = match mode {
             ThemeMode::Light => cx.theme().light_theme.name.clone(),
             ThemeMode::Dark => cx.theme().dark_theme.name.clone(),
@@ -150,20 +149,22 @@ impl SwitchHostsApp {
         let default = default_color_theme(mode, cx).name.clone();
         let names = themes::names(ThemeRegistry::global(cx).themes(), mode, &default);
         let selected = names.iter().position(|name| *name == current).map(IndexPath::new);
-        let select = cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx).searchable(true));
-        cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
+        let select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(names), selected, window, cx).searchable(true)
+        });
+        let sub = cx.subscribe_in(&select, window, move |_, _, event, window, cx| {
             if let SelectEvent::Confirm(Some(name)) = event {
                 set_color_theme(mode, name, window, cx);
             }
-        })
-        .detach();
-        select
+        });
+        (select, sub)
     }
 
     pub(super) fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
-        let light_select = Self::color_theme_select(ThemeMode::Light, window, cx);
-        let dark_select = Self::color_theme_select(ThemeMode::Dark, window, cx);
+        let (light_select, light_sub) = Self::color_theme_select(ThemeMode::Light, window, cx);
+        let (dark_select, dark_sub) = Self::color_theme_select(ThemeMode::Dark, window, cx);
+        self.preferences_subs = vec![light_sub, dark_sub];
         window.open_dialog(cx, move |dialog, _, cx| {
             let settings = Settings::global(cx);
             let multi = view.read(cx).store.multi_select;
@@ -259,12 +260,13 @@ impl SwitchHostsApp {
                     .child(start_in_tray);
             }
 
+            let fg = cx.theme().foreground;
             dialog.title(t!("preferences")).w(px(420.)).child(
                 v_flex()
                     .gap_5()
                     .pb_2()
-                    .child(section(t!("language"), cx).child(language))
-                    .child(section(t!("theme"), cx).child(theme).child(color_themes))
+                    .child(form_section(t!("language"), fg).child(language))
+                    .child(form_section(t!("theme"), fg).child(theme).child(color_themes))
                     .child(general),
             )
         });

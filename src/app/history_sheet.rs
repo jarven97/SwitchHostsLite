@@ -13,7 +13,8 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use super::browser_panel::{profile_rev_text, rev_kind_label};
-use super::{HistoryScope, Selection, SwitchHostsApp, display_title, sheet_footer, sheet_width};
+use super::ui_helpers::{display_title, sheet_footer, sheet_width};
+use super::{HistoryScope, Selection, SwitchHostsApp};
 use crate::browser::{self, RevKind};
 use crate::i18n::error_text;
 use crate::store::{self, History, HistoryEntry};
@@ -104,7 +105,35 @@ impl SwitchHostsApp {
 
     fn selected_history_row(&self) -> Option<HistoryRow> {
         let id = self.history_selected.as_ref()?;
-        self.history_rows(true).into_iter().find(|row| &row.id == id)
+        match &self.history_scope {
+            HistoryScope::Hosts => self
+                .history_entries()
+                .iter()
+                .find(|entry| &entry.id == id)
+                .map(|entry| HistoryRow {
+                    id: entry.id.clone(),
+                    created_at: entry.created_at,
+                    meta: t!(
+                        "history_entry_size",
+                        lines = entry.line_count(),
+                        bytes = entry.content.len()
+                    )
+                    .into(),
+                    text: entry.content.clone(),
+                }),
+            HistoryScope::Profile(profile_id) => {
+                let profile = self.store.profile(profile_id)?;
+                let rev = profile.revs.iter().find(|rev| &rev.id == id)?;
+                let mappings =
+                    browser::mappings(&self.store.switched_content(&rev.snapshot.switches)).len();
+                Some(HistoryRow {
+                    id: rev.id.clone(),
+                    created_at: rev.created_at,
+                    meta: rev_kind_label(rev.kind),
+                    text: profile_rev_text(&rev.snapshot, mappings),
+                })
+            }
+        }
     }
 
     fn refresh_history_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
