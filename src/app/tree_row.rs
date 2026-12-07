@@ -5,7 +5,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::display_title;
+use super::ui_helpers::display_title;
 use crate::store::{Item, ItemKind};
 
 /// Keeps pressing a control from starting a drag of its row.

@@ -8,7 +8,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use super::{Current, SwitchHostsApp, display_title, folder_mode_label, item_icon, kind_label};
+use super::ui_helpers::{
+    display_title, folder_mode_label, item_icon, kind_label, trash_action_buttons,
+};
+use super::{Current, SwitchHostsApp};
 use crate::store::{self, Item, ItemKind, TrashItem};
 use crate::{hosts, remote};
 
@@ -184,29 +187,6 @@ impl SwitchHostsApp {
             .child(heading(item_icon(&trash.item), display_title(&trash.item.title)))
             .child(field(t!("hosts_type"), kind_label(trash.item.kind), cx))
             .child(field(t!("deleted_at"), store::format_time(trash.deleted_at), cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("info-restore")
-                            .small()
-                            .icon(IconName::RotateCcw)
-                            .label(t!("restore"))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.restore_trash(restore_id.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("info-purge")
-                            .danger()
-                            .small()
-                            .label(t!("delete_permanently"))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.purge_trash(Some(purge_id.clone()), window, cx)
-                            })),
-                    ),
-            )
+            .child(trash_action_buttons("info", restore_id, purge_id, cx))
     }
 }

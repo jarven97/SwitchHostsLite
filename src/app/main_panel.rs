@@ -12,9 +12,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
-use super::{Current, SwitchHostsApp, TOP_BAR_HEIGHT, display_title, item_icon};
+use super::{Current, SwitchHostsApp, TOP_BAR_HEIGHT};
 use super::browser_panel::{block_label, mode_short};
 use super::splitter::PanelEdge;
+use super::ui_helpers::{badge_pill, display_title, item_icon};
 
 /// Keeps a press on a toolbar control from becoming a Windows title-bar drag.
 /// The bar's drag area makes the system swallow clicks on its children
@@ -103,32 +104,8 @@ impl SwitchHostsApp {
                         .gap_2()
                         .children(icon.map(|icon| Icon::new(icon).small().text_color(muted)))
                         .child(div().min_w_0().truncate().text_sm().font_semibold().child(title))
-                        .when_some(badge, |this, badge| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(badge),
-                            )
-                        })
-                        .when(readonly, |this| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(t!("read_only")),
-                            )
-                        })
+                        .when_some(badge, |this, badge| this.child(badge_pill(badge, border, muted)))
+                        .when(readonly, |this| this.child(badge_pill(t!("read_only"), border, muted)))
                         .children(switch.map(no_drag)),
                 )
                 .child(no_drag(
@@ -141,8 +118,11 @@ impl SwitchHostsApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx))),
                 ))
                 .when(in_browser, |this| {
-                    let stoppable =
-                        self.selected_profile().is_some_and(|profile| self.profile_stoppable(profile));
+                    let profile = self.selected_profile();
+                    let profile_id = profile.map(|p| p.id.as_str());
+                    let launching = profile_id.is_some_and(|id| self.launching.contains(id));
+                    let stopping = profile_id.is_some_and(|id| self.stopping.contains(id));
+                    let stoppable = profile.is_some_and(|p| self.profile_stoppable(p));
                     if stoppable {
                         return this.child(no_drag(
                             Button::new("stop-profile")
@@ -150,15 +130,16 @@ impl SwitchHostsApp {
                                 .small()
                                 .icon(IconName::Square)
                                 .label(t!("stop"))
-                                .loading(self.stopping)
+                                .loading(stopping)
+                                .disabled(stopping)
                                 .tooltip(t!("stop"))
-                                .when(!self.stopping, |this| this.cursor_pointer())
+                                .when(!stopping, |this| this.cursor_pointer())
                                 .on_click(cx.listener(|this, _, window, cx| this.stop_profile(window, cx))),
                         ));
                     }
                     let blocked = self.profile_block();
-                    let launchable = blocked.is_none();
-                    let tooltip = match (blocked, self.selected_profile()) {
+                    let launchable = profile_id.is_some() && !launching && blocked.is_none();
+                    let tooltip = match (blocked, profile) {
                         (Some(block), Some(profile)) => block_label(block, profile.browser),
                         _ => t!("launch").into(),
                     };
@@ -168,7 +149,7 @@ impl SwitchHostsApp {
                             .small()
                             .icon(IconName::Play)
                             .label(t!("launch"))
-                            .loading(self.launching)
+                            .loading(launching)
                             .disabled(!launchable)
                             .tooltip(tooltip)
                             .when(launchable, |this| this.cursor_pointer())
@@ -195,10 +176,10 @@ impl SwitchHostsApp {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         if self.in_browser_view() {
-            let content = match self.selected_profile() {
-                Some(profile) => self.render_profile_tree(profile, cx),
-                None => self.render_profile_empty(cx).into_any_element(),
+            let Some(profile) = self.selected_profile() else {
+                return self.render_profile_empty(cx).into_any_element();
             };
+            let content = self.render_profile_tree(profile, cx);
             if !self.show_info {
                 return content;
             }
