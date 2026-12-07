@@ -26,6 +26,15 @@
 !define APP_EXE "switch-hosts-lite.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwitchHostsLite"
 
+!ifdef VERSIONQUAD
+  VIProductVersion "${VERSIONQUAD}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Installer"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+  VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Apache-2.0"
+!endif
+
 Name "${APP_NAME}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\SwitchHostsLite"
@@ -124,14 +133,17 @@ LangString APP_RUNNING_MANUAL ${LANG_SIMPCHINESE} "SwitchHosts Lite 正在运行
 !insertmacro EnsureAppClosed "un."
 
 Function .onInit
+  SetRegView 64
   Call EnsureAppClosed
 FunctionEnd
 
 Function un.onInit
+  SetRegView 64
   Call un.EnsureAppClosed
 FunctionEnd
 
 Section "SwitchHosts Lite" SecMain
+  SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "${APP_SRC}"
@@ -155,6 +167,7 @@ Section "SwitchHosts Lite" SecMain
 SectionEnd
 
 Section "Uninstall"
+  SetRegView 64
   SetShellVarContext all
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"
