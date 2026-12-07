@@ -27,7 +27,11 @@ fn xml_escape(s: &str) -> String {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -110,7 +114,12 @@ mod imp {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&path, plist_xml(&expected(&exe)))?;
+            let tmp = path.with_extension("plist.tmp");
+            std::fs::write(&tmp, plist_xml(&expected(&exe)))?;
+            if let Err(err) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
         } else {
             match std::fs::remove_file(&path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -134,12 +143,10 @@ mod imp {
         },
     };
 
+    use crate::windows::wide;
+
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "SwitchHostsLite";
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
 
     pub fn expected(exe: &Path) -> String {
         run_command(&exe.to_string_lossy())
@@ -196,12 +203,13 @@ mod imp {
     }
 
     pub fn set(enabled: bool) -> Result<()> {
+        let data = enabled
+            .then(|| std::env::current_exe().map(|exe| wide(&expected(&exe))))
+            .transpose()?;
         let hkey = open_write_key()?;
         let name = wide(VALUE_NAME);
-        let status = if enabled {
-            let exe = std::env::current_exe()?;
-            let data = wide(&expected(&exe));
-            unsafe {
+        let status = match data {
+            Some(data) => unsafe {
                 RegSetValueExW(
                     hkey,
                     name.as_ptr(),
@@ -210,9 +218,8 @@ mod imp {
                     data.as_ptr().cast(),
                     u32::try_from(data.len() * 2).unwrap_or(u32::MAX),
                 )
-            }
-        } else {
-            unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
+            },
+            None => unsafe { RegDeleteValueW(hkey, name.as_ptr()) },
         };
         unsafe { RegCloseKey(hkey) };
         match status {
@@ -266,5 +273,10 @@ mod tests {
             run_command(r"C:\Program Files\SwitchHostsLite\switch-hosts-lite.exe"),
             r#""C:\Program Files\SwitchHostsLite\switch-hosts-lite.exe" --autostart"#
         );
+    }
+
+    #[test]
+    fn xml_unescape_handles_quotes_and_amp_order() {
+        assert_eq!(xml_unescape("&quot;a&apos;b&amp;lt;&quot;"), "\"a'b&lt;\"");
     }
 }

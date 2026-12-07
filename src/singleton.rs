@@ -48,6 +48,7 @@ mod macos {
     use super::InstanceGuard;
 
     const LOCK_FILE: &str = "instance.lock";
+    const READY_MARKER: &[u8] = b"ready\n";
     const SHOW_NOTIFICATION: &[u8] = b"org.switchhostslite.show\0";
     const WAKE_ATTEMPTS: u32 = 20;
     const WAKE_INTERVAL: Duration = Duration::from_millis(50);
@@ -102,17 +103,22 @@ mod macos {
     pub(super) fn acquire() -> io::Result<Option<InstanceGuard>> {
         let dir = crate::store::data_dir();
         std::fs::create_dir_all(&dir)?;
+        let lock_path = dir.join(LOCK_FILE);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(dir.join(LOCK_FILE))?;
+            .open(&lock_path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(InstanceGuard { _file: file })),
+            Ok(()) => {
+                // Clear any previous instance's ready marker before watch() runs.
+                let _ = file.set_len(0);
+                Ok(Some(InstanceGuard { _file: file }))
+            }
             Err(TryLockError::WouldBlock) => {
-                wake_existing();
+                wake_existing(&lock_path);
                 Ok(None)
             }
             Err(TryLockError::Error(error)) => Err(error),
@@ -128,18 +134,21 @@ mod macos {
         (!name.is_null()).then_some(name)
     }
 
-    fn wake_existing() {
+    fn wake_existing(lock_path: &std::path::Path) {
+        for _ in 0..WAKE_ATTEMPTS {
+            if std::fs::read_to_string(lock_path).is_ok_and(|s| s.contains("ready")) {
+                break;
+            }
+            std::thread::sleep(WAKE_INTERVAL);
+        }
         let Some(name) = notification_name() else {
             return;
         };
         // SAFETY: the distributed center is process-wide and never released;
-        // the notification name stays alive through every post.
+        // the notification name stays alive through the post.
         unsafe {
             let center = CFNotificationCenterGetDistributedCenter();
-            for _ in 0..WAKE_ATTEMPTS {
-                CFNotificationCenterPostNotification(center, name, ptr::null(), ptr::null(), 1);
-                std::thread::sleep(WAKE_INTERVAL);
-            }
+            CFNotificationCenterPostNotification(center, name, ptr::null(), ptr::null(), 1);
             CFRelease(name);
         }
     }
@@ -166,6 +175,7 @@ mod macos {
                 4,
             );
         }
+        let _ = std::fs::write(crate::store::data_dir().join(LOCK_FILE), READY_MARKER);
         cx.on_app_quit(move |_| {
             // SAFETY: unregister before freeing the observer and notification
             // name; neither may be used by the notification center afterwards.
@@ -217,6 +227,7 @@ mod windows {
     };
 
     use super::InstanceGuard;
+    use crate::windows::wide;
 
     const MUTEX: &str = "Local\\SwitchHostsLite.Instance";
     pub(crate) const CLASS: &str = "SwitchHostsLiteTray";
@@ -277,9 +288,5 @@ mod windows {
             }
             std::thread::sleep(WAKE_INTERVAL);
         }
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
     }
 }

@@ -111,8 +111,10 @@ fn main() {
             // Started by the login item with "start in tray" on: keep the
             // window closed and, on macOS, drop the Dock tile from the start.
             #[cfg(any(target_os = "macos", windows))]
-            let start_hidden =
-                autostart::launched_from_login() && settings::Settings::global(cx).start_in_tray;
+            let start_hidden = tray::initially_hidden(
+                autostart::launched_from_login(),
+                settings::Settings::global(cx).start_in_tray,
+            );
             #[cfg(not(any(target_os = "macos", windows)))]
             let start_hidden = false;
             #[cfg(target_os = "macos")]
