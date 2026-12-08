@@ -74,18 +74,23 @@ LangString APP_RUNNING_MANUAL ${LANG_SIMPCHINESE} "SwitchHosts Lite 正在运行
     nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${APP_EXE}" /NH'
     Pop $R0
     Pop $R1
-    System::Call 'msvcrt::wcsstr(w $R1, w "${APP_EXE}") p .rR0'
+    StrCpy $R0 0
+    System::Call 'shlwapi::StrStrIW(w R1, w "${APP_EXE}") p .R0'
   FunctionEnd
 
   Function ${UN}PostQuit
-    System::Call 'user32::RegisterWindowMessageW(w "SwitchHostsLite_Quit") i .rR2'
+    StrCpy $R2 0
+    System::Call 'user32::RegisterWindowMessageW(w "SwitchHostsLite_Quit") i .R2'
+    ${If} $R2 == 0
+      Return
+    ${EndIf}
     StrCpy $R3 0
     ${Do}
-      System::Call 'user32::FindWindowExW(p -3, p $R3, w "SwitchHostsLiteTray", w "SwitchHosts Lite Tray") p .rR3'
+      System::Call 'user32::FindWindowExW(p -3, p R3, w "SwitchHostsLiteTray", w "SwitchHosts Lite Tray") p .R3'
       ${If} $R3 == 0
         ${Break}
       ${EndIf}
-      System::Call 'user32::PostMessageW(p $R3, i $R2, p 0, p 0)'
+      System::Call 'user32::PostMessageW(p R3, i R2, p 0, p 0)'
     ${Loop}
   FunctionEnd
 
@@ -105,7 +110,8 @@ LangString APP_RUNNING_MANUAL ${LANG_SIMPCHINESE} "SwitchHosts Lite 正在运行
     check:
     Call ${UN}AppRunning
     StrCmp $R0 0 done
-    System::Call 'user32::FindWindowExW(p -3, p 0, w "SwitchHostsLiteTray", w "SwitchHosts Lite Tray") p .rR1'
+    StrCpy $R1 0
+    System::Call 'user32::FindWindowExW(p -3, p 0, w "SwitchHostsLiteTray", w "SwitchHosts Lite Tray") p .R1'
     ${If} ${Silent}
       StrCmp $R1 0 wait
       Call ${UN}PostQuit
@@ -118,12 +124,12 @@ LangString APP_RUNNING_MANUAL ${LANG_SIMPCHINESE} "SwitchHosts Lite 正在运行
     ${EndIf}
     StrCmp $R1 0 manual
     ; MessageBox takes at most two return-check jumps; Yes falls through.
-    MessageBox MB_YESNOCANCEL|MB_ICONQUESTION "$(APP_RUNNING)" /SD IDYES IDNO manual IDCANCEL cancel
+    MessageBox MB_YESNOCANCEL|MB_ICONQUESTION|MB_SETFOREGROUND|MB_TOPMOST "$(APP_RUNNING)" /SD IDYES IDNO manual IDCANCEL cancel
     Call ${UN}PostQuit
     Call ${UN}WaitExit
     Goto check
     manual:
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(APP_RUNNING_MANUAL)" /SD IDRETRY IDRETRY check IDCANCEL cancel
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_SETFOREGROUND|MB_TOPMOST "$(APP_RUNNING_MANUAL)" /SD IDRETRY IDRETRY check IDCANCEL cancel
     cancel:
     Abort
     done:
