@@ -34,7 +34,7 @@ impl SwitchHostsApp {
     ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let tile = crate::tile::ensure(profile);
+        let tile = self.profile_tile(profile);
         let hovered = self
             .profile_inputs
             .as_ref()

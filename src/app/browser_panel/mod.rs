@@ -13,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use rust_i18n::t;
 
-use super::SwitchHostsApp;
+use super::{SwitchHostsApp, TILE_REFRESH_DELAY};
 use crate::browser::{self, BrowserKind, ProfileMode, ProfileSnapshot, RevKind};
 
 /// The single-line fields of the selected profile. Rebuilt whenever the
@@ -277,20 +277,49 @@ impl SwitchHostsApp {
     }
 
     fn set_profile_color(&mut self, color: Option<[u8; 3]>, cx: &mut Context<Self>) {
-        if self.selected_profile().is_some_and(|p| p.tile_color == color) {
+        let Some(id) = self
+            .selected_profile()
+            .filter(|p| p.tile_color != color)
+            .map(|p| p.id.clone())
+        else {
             return;
-        }
+        };
         let recorded = self.profile_inputs.as_ref().is_some_and(|i| i.color_rev.get());
-        self.mutate_profile(cx, |profile| {
+        if let Some(profile) = self.store.profile_mut(&id) {
             if !recorded {
                 profile.push_rev(RevKind::Color);
             }
             profile.tile_color = color;
-        });
+        }
         if let Some(inputs) = &self.profile_inputs {
             inputs.color_rev.set(true);
         }
-        self.refresh_profile_tile(cx);
+        self.invalidate();
+        self.persist_later(cx);
+        self.schedule_profile_tile_refresh(id, cx);
+    }
+
+    /// Recomposite the profile's picture after a short pause so dragging a
+    /// color slider stays smooth.
+    fn schedule_profile_tile_refresh(&mut self, id: String, cx: &mut Context<Self>) {
+        self.dirty_tiles.insert(id);
+        self.tile_refresh_generation += 1;
+        let generation = self.tile_refresh_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TILE_REFRESH_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.tile_refresh_generation != generation {
+                    return;
+                }
+                let ids: Vec<String> = this.dirty_tiles.drain().collect();
+                for id in ids {
+                    this.refresh_profile_tile_for(&id, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Recomposite the mark and drop the info panel's cached preview of it.
@@ -301,12 +330,14 @@ impl SwitchHostsApp {
         self.refresh_profile_tile_for(&id, cx);
     }
 
-    fn refresh_profile_tile_for(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(in crate::app) fn refresh_profile_tile_for(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.dirty_tiles.remove(id);
         let Some(profile) = self.store.profile(id) else {
             return;
         };
         crate::tile::refresh(profile);
         crate::tile::invalidate_preview(id, cx);
+        self.tile_paths.borrow_mut().remove(id);
     }
 
     /// Adopt a name or color the user changed inside the browser, read back on
@@ -350,6 +381,8 @@ impl SwitchHostsApp {
         }
         if changed {
             crate::tile::invalidate_preview(id, cx);
+            self.dirty_tiles.remove(id);
+            self.tile_paths.borrow_mut().remove(id);
             if selected {
                 self.refresh_profile_inputs(window, cx);
             }
@@ -416,9 +449,18 @@ impl SwitchHostsApp {
             let Some(source) = picked.await else {
                 return;
             };
+            #[cfg(windows)]
+            let saved = {
+                let id = id.clone();
+                let source = source.clone();
+                cx.background_executor()
+                    .spawn(async move { crate::tile::save_image(&id, &source).is_some() })
+                    .await
+            };
             this.update_in(cx, |this, window, cx| {
-                // Decoding is cheap enough to stay on the UI thread.
-                if crate::tile::save_image(&id, &source).is_none() {
+                #[cfg(not(windows))]
+                let saved = crate::tile::save_image(&id, &source).is_some();
+                if !saved {
                     let err: anyhow::Error = crate::i18n::LocalizedError::new("err_image_load")
                         .detail(source.display().to_string())
                         .into();

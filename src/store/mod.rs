@@ -7,6 +7,7 @@ mod tree;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{Context as _, Result};
@@ -156,16 +157,29 @@ pub fn data_dir() -> PathBuf {
         .join("SwitchHostsLite")
 }
 
-pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    let text = serde_json::to_string_pretty(value)?;
     // Write a sibling file first, so a crash mid-write never leaves a truncated file.
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
 }
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_atomic_json(path, &bytes)
+}
+
+pub(crate) fn write_json_compact(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    write_atomic_json(path, &bytes)
+}
+
+/// Serializes `data.json` writes across background saves and quit flushes so
+/// an older snapshot can never overwrite a newer one.
+static STORE_WRITE_LOCK: Mutex<u64> = Mutex::new(0);
 
 /// Read a JSON file, or `default()` when it is missing or unreadable.
 pub(crate) fn load_json<T: DeserializeOwned>(path: &Path, default: impl FnOnce() -> T) -> T {
@@ -200,7 +214,28 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<()> {
-        write_json(&Self::path(), self)
+        write_json_compact(&Self::path(), self)
+    }
+
+    pub fn save_if_latest(&self, seq: u64) -> Result<()> {
+        let mut written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        if seq <= *written {
+            return Ok(());
+        }
+        self.save()?;
+        *written = seq;
+        Ok(())
+    }
+
+    pub fn save_sync(&self, seq: u64) -> Result<()> {
+        let mut written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        self.save()?;
+        *written = (*written).max(seq);
+        Ok(())
+    }
+
+    pub fn wait_pending_saves() {
+        let _written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     }
 
     pub fn has_trash(&self) -> bool {

@@ -6,8 +6,13 @@ use std::os::windows::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HWND, LPARAM, PROPERTYKEY, WAIT_OBJECT_0};
-use windows_sys::Win32::Storage::FileSystem::{GetFullPathNameW, GetLongPathNameW};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GENERIC_WRITE,
+    GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, PROPERTYKEY, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, GetFullPathNameW, GetLongPathNameW, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
@@ -23,7 +28,7 @@ use windows_sys::Win32::UI::Shell::PropertiesSystem::SHGetPropertyStoreForWindow
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetWindowThreadProcessId, HWND_MESSAGE, ICON_BIG, ICON_SMALL, IsWindowVisible, PostMessageW,
-    SendMessageW, WM_CLOSE, WM_SETICON,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_CLOSE, WM_SETICON,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR};
 
@@ -34,11 +39,9 @@ const RETRY: Duration = Duration::from_millis(400);
 const RETRIES: u32 = 30;
 /// Stabilization passes after the first window appears so Chromium/Edge frames
 /// that reset their own icon/AppID during startup retain ours.
-const STABILIZE_DELAYS: [Duration; 4] = [
-    Duration::from_millis(500),
-    Duration::from_millis(1000),
-    Duration::from_millis(1500),
-    Duration::from_millis(2000),
+const STABILIZE_DELAYS: [Duration; 2] = [
+    Duration::from_millis(600),
+    Duration::from_millis(1600),
 ];
 
 const IID_I_PROPERTY_STORE: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99);
@@ -217,17 +220,67 @@ fn is_browser_app_name(name: &[u16]) -> bool {
     lower.contains("edge") || lower.contains("chrome") || lower.contains("browser")
 }
 
-/// Query Windows Restart Manager for the live PID locking Chromium/Edge's
-/// `lockfile` or `SingletonLock`. Stale lock files left after a crash yield 0
-/// processes and therefore return `None`.
-fn lockfile_owner_pid(user_data_dir: &Path) -> Option<u32> {
-    let candidates = [
+/// Whether `path` exists and is currently held open by another process without
+/// write sharing (Chromium's `lockfile` / `SingletonLock`). Stale lock files
+/// left after a crash can be opened exclusively and return `false` in
+/// microseconds without triggering a system-wide Restart Manager handle scan.
+fn is_file_locked(path: &Path) -> bool {
+    let path_w = wide_os(path.as_os_str());
+    // SAFETY: `path_w` is NUL-terminated and outlives `CreateFileW`.
+    unsafe {
+        let handle = CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if handle != INVALID_HANDLE_VALUE {
+            CloseHandle(handle);
+            return false;
+        }
+        matches!(GetLastError(), ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    }
+}
+
+fn lockfile_candidates(user_data_dir: &Path) -> [PathBuf; 2] {
+    [
         user_data_dir.join("lockfile"),
         user_data_dir.join("SingletonLock"),
-    ];
+    ]
+}
+
+fn is_lockfile_locked(user_data_dir: &Path) -> bool {
+    lockfile_candidates(user_data_dir)
+        .iter()
+        .any(|path| is_file_locked(path))
+}
+
+fn singleton_titles(user_data_dir: &Path) -> (PathBuf, Vec<OsString>) {
+    let normalized = normalize_win_path(user_data_dir);
+    let mut titles = Vec::with_capacity(2);
+    push_unique_title(&mut titles, &normalized);
+    push_unique_title(&mut titles, user_data_dir);
+    (normalized, titles)
+}
+
+/// Fast liveness check for a Chromium/Edge `user_data_dir` without invoking
+/// Restart Manager.
+pub fn is_singleton_running(user_data_dir: &Path) -> bool {
+    let (normalized, titles) = singleton_titles(user_data_dir);
+    probe_singleton_windows(&titles).is_some() || is_lockfile_locked(&normalized)
+}
+
+/// Query Windows Restart Manager for the live PID locking Chromium/Edge's
+/// `lockfile` or `SingletonLock`. Only runs when the file is actively locked,
+/// so stale lock files never trigger a system-wide handle scan.
+fn lockfile_owner_pid(user_data_dir: &Path) -> Option<u32> {
+    let candidates = lockfile_candidates(user_data_dir);
     let existing: Vec<Vec<u16>> = candidates
         .iter()
-        .filter(|path| path.exists())
+        .filter(|path| is_file_locked(path))
         .map(|path| wide_os(path.as_os_str()))
         .collect();
     if existing.is_empty() {
@@ -289,10 +342,7 @@ fn lockfile_owner_pid(user_data_dir: &Path) -> Option<u32> {
 /// The pid of the Chromium/Edge instance owning `user_data_dir`, probing
 /// normalized singleton message windows and falling back to lockfile ownership.
 pub fn singleton_pid(user_data_dir: &Path) -> Option<u32> {
-    let normalized = normalize_win_path(user_data_dir);
-    let mut titles = Vec::with_capacity(2);
-    push_unique_title(&mut titles, &normalized);
-    push_unique_title(&mut titles, user_data_dir);
+    let (normalized, titles) = singleton_titles(user_data_dir);
     probe_singleton_windows(&titles).or_else(|| lockfile_owner_pid(&normalized))
 }
 
@@ -313,14 +363,16 @@ pub fn hand_off_window_icon(
         .exists()
         .then(|| wide(&relaunch_icon_resource(&tile_ico)));
     let relaunch_name = (!profile_name.trim().is_empty()).then(|| wide(profile_name));
+    let normalized_udd = user_data_dir.as_deref().map(singleton_titles);
 
     std::thread::spawn(move || {
         // SAFETY: STA is balanced with CoUninitialize before exiting this thread.
         let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         let mut icon: *mut c_void = std::ptr::null_mut();
         let mut any_applied = false;
+        let mut current_pid = initial_pid;
 
-        let apply_pass = |icon: &mut *mut c_void| -> bool {
+        let apply_pass = |icon: &mut *mut c_void, current_pid: &mut u32| -> bool {
             if icon.is_null()
                 && let Some(png_path) = tile_png.as_deref()
                 && let Ok(png) = std::fs::read(png_path)
@@ -330,12 +382,17 @@ pub fn hand_off_window_icon(
                     CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, 0, 0, 0)
                 };
             }
-            let pid = user_data_dir
-                .as_deref()
-                .and_then(singleton_pid)
-                .unwrap_or(initial_pid);
+            if let Some((norm, titles)) = normalized_udd.as_ref() {
+                if let Some(pid) = probe_singleton_windows(titles) {
+                    *current_pid = pid;
+                } else if wait_for_exit(*current_pid, Duration::ZERO)
+                    && let Some(pid) = lockfile_owner_pid(norm)
+                {
+                    *current_pid = pid;
+                }
+            }
             let mut target = Target {
-                pid,
+                pid: *current_pid,
                 icon: *icon,
                 app_id: &app_id,
                 relaunch_icon: relaunch_icon.as_deref(),
@@ -350,7 +407,7 @@ pub fn hand_off_window_icon(
         };
 
         for _ in 0..RETRIES {
-            if apply_pass(&mut icon) {
+            if apply_pass(&mut icon, &mut current_pid) {
                 any_applied = true;
                 break;
             }
@@ -360,15 +417,14 @@ pub fn hand_off_window_icon(
         if any_applied {
             for delay in STABILIZE_DELAYS {
                 std::thread::sleep(delay);
-                let live = user_data_dir
-                    .as_deref()
-                    .and_then(singleton_pid)
-                    .is_some()
-                    || !wait_for_exit(initial_pid, Duration::ZERO);
+                let live = !wait_for_exit(current_pid, Duration::ZERO)
+                    || normalized_udd.as_ref().is_some_and(|(norm, titles)| {
+                        probe_singleton_windows(titles).is_some() || is_lockfile_locked(norm)
+                    });
                 if !live {
                     break;
                 }
-                let _ = apply_pass(&mut icon);
+                let _ = apply_pass(&mut icon, &mut current_pid);
             }
         }
 
@@ -466,8 +522,25 @@ unsafe extern "system" fn apply_window_mark(window: HWND, lparam: LPARAM) -> BOO
             target.relaunch_name,
         );
         if !target.icon.is_null() {
-            SendMessageW(window, WM_SETICON, ICON_BIG as usize, target.icon as isize);
-            SendMessageW(window, WM_SETICON, ICON_SMALL as usize, target.icon as isize);
+            let mut result = 0usize;
+            SendMessageTimeoutW(
+                window,
+                WM_SETICON,
+                ICON_BIG as usize,
+                target.icon as isize,
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                250,
+                &mut result,
+            );
+            SendMessageTimeoutW(
+                window,
+                WM_SETICON,
+                ICON_SMALL as usize,
+                target.icon as isize,
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                250,
+                &mut result,
+            );
         }
     }
     target.updated += 1;
@@ -560,5 +633,30 @@ mod tests {
             relaunch_icon_resource(path),
             r"C:\Users\test\profile-tiles\p1.ico,0"
         );
+    }
+
+    #[test]
+    fn is_lockfile_locked_handles_missing_stale_and_active_locks() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("shl-lockfile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!is_lockfile_locked(&dir));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("lockfile");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(!is_lockfile_locked(&dir));
+
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(1)
+            .open(&lock)
+            .unwrap();
+        assert!(is_lockfile_locked(&dir));
+        drop(held);
+        assert!(!is_lockfile_locked(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

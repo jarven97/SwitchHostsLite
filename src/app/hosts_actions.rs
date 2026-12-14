@@ -7,25 +7,28 @@ use rust_i18n::t;
 use super::ui_helpers::display_title;
 use super::{AUTO_APPLY_DELAY, REMOTE_POLL, Selection, SwitchHostsApp};
 use crate::i18n::error_text;
-use crate::store::{History, ItemKind, Store};
+use crate::store::{History, ItemKind};
 use crate::{hosts, remote, store};
 
 impl SwitchHostsApp {
     /// Switch an item and write the hosts right away, asking for privileges
     /// when needed. The switch is reverted when writing fails.
     pub(super) fn toggle(&mut self, id: String, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = self.store.clone();
+        self.sync_editor(cx);
+        let snapshot = self.store.switch_snapshot();
+        let before = self.store.enabled_content();
         self.store.set_on(&id, on);
         self.store_changed(window, cx);
-        if self.store.enabled_content() != snapshot.enabled_content() {
-            self.apply(Some(snapshot), false, window, cx);
+        let after = self.store.enabled_content();
+        if after != before {
+            self.apply(Some(after), Some(snapshot), false, window, cx);
         }
     }
 
     pub(super) fn toggle_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(item) = self.store.find_mut(id) {
             item.collapsed = !item.collapsed;
-            self.persist(cx);
+            self.persist_later(cx);
         }
     }
 
@@ -85,7 +88,8 @@ impl SwitchHostsApp {
     /// success notification.
     pub(super) fn apply(
         &mut self,
-        rollback: Option<Store>,
+        prepared_content: Option<String>,
+        rollback: Option<Vec<(String, bool)>>,
         quiet: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -94,21 +98,31 @@ impl SwitchHostsApp {
             return;
         }
         self.applying = true;
-        self.flush_save();
+        self.flush_save_async(cx);
         cx.notify();
 
-        let content = self.store.enabled_content();
+        let content = prepared_content.unwrap_or_else(|| self.store.enabled_content());
         let revision = self.revision;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { hosts::apply(&content) })
+                .spawn(async move {
+                    let (previous, written) = hosts::apply(&content)?;
+                    if previous != written
+                        && let Err(err) = History::record_on_disk(&previous, &written)
+                    {
+                        eprintln!("save history failed: {err:#}");
+                    }
+                    Ok::<_, anyhow::Error>((previous, written))
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.applying = false;
                 match result {
                     Ok((previous, written)) => {
-                        this.record_history(&previous, &written);
+                        if let Some(history) = &mut this.history {
+                            history.record_change(&previous, &written);
+                        }
                         if !quiet {
                             window.push_notification(Notification::success(t!("hosts_updated")), cx);
                         }
@@ -117,7 +131,7 @@ impl SwitchHostsApp {
                         if let Some(snapshot) = rollback
                             && this.revision == revision
                         {
-                            this.store = snapshot;
+                            this.store.restore_switches(&snapshot);
                             this.store_changed(window, cx);
                         }
                         Self::notify_error(window, error_text(&err), cx);
@@ -142,16 +156,17 @@ impl SwitchHostsApp {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(AUTO_APPLY_DELAY).await;
             this.update_in(cx, |this, window, cx| {
-                if this.edit_generation != generation
-                    || !this.store.is_effective(&id)
-                    || this.is_applied()
-                {
+                if this.edit_generation != generation {
+                    return;
+                }
+                this.sync_editor(cx);
+                if !this.store.is_effective(&id) || this.is_applied() {
                     return;
                 }
                 if this.applying {
                     this.schedule_auto_apply(id, window, cx);
                 } else {
-                    this.apply(None, true, window, cx);
+                    this.apply(None, None, true, window, cx);
                 }
             })
             .ok();
@@ -201,33 +216,48 @@ impl SwitchHostsApp {
                     Ok(content) => {
                         // The item may have been deleted or its URL edited
                         // while the fetch ran; such a result is discarded.
-                        let unchanged = this
+                        let content_changed = this
                             .store
                             .find(&id)
-                            .is_some_and(|i| i.kind == ItemKind::Remote && i.url == url);
-                        if unchanged {
-                            this.mutate(window, cx, |store| {
-                                if let Some(item) = store.find_mut(&id) {
-                                    item.content = content;
+                            .filter(|i| i.kind == ItemKind::Remote && i.url == url)
+                            .map(|i| i.content != content);
+                        match content_changed {
+                            Some(true) => {
+                                this.mutate(window, cx, |store| {
+                                    if let Some(item) = store.find_mut(&id) {
+                                        item.content = content;
+                                        item.last_refresh = Some(now);
+                                    }
+                                });
+                            }
+                            Some(false) => {
+                                if let Some(item) = this.store.find_mut(&id) {
                                     item.last_refresh = Some(now);
                                 }
-                            });
-                            if manual {
-                                window.push_notification(
-                                    Notification::success(t!("remote_refreshed")),
-                                    cx,
-                                );
+                                if manual {
+                                    this.persist_later(cx);
+                                } else {
+                                    this.save_pending = true;
+                                }
                             }
+                            None => {}
+                        }
+                        if content_changed.is_some() && manual {
+                            window.push_notification(
+                                Notification::success(t!("remote_refreshed")),
+                                cx,
+                            );
                         }
                     }
                     Err(err) => {
                         if let Some(item) = this.store.find_mut(&id) {
                             item.last_refresh = Some(now);
                         }
-                        this.persist(cx);
                         if manual {
+                            this.persist_later(cx);
                             Self::notify_error(window, error_text(&err), cx);
                         } else {
+                            this.save_pending = true;
                             eprintln!("remote refresh failed: {err:#}");
                         }
                     }
@@ -259,22 +289,6 @@ impl SwitchHostsApp {
             }
         })
         .detach();
-    }
-
-    pub(super) fn record_history(&mut self, previous: &str, next: &str) {
-        if previous == next {
-            return;
-        }
-        let mut loaded = None;
-        let history = match &mut self.history {
-            Some(history) => history,
-            None => loaded.insert(History::load()),
-        };
-        if history.record_change(previous, next)
-            && let Err(err) = history.save()
-        {
-            eprintln!("save history failed: {err:#}");
-        }
     }
 
     pub(super) fn after_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {

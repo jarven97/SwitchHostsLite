@@ -19,6 +19,7 @@ impl SwitchHostsApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let name = format!("swh_data_{}.json", chrono::Local::now().format("%Y%m%d_%H%M%S"));
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        self.sync_editor(cx);
         let payload = store::prepare_export(&self.store);
         cx.spawn_in(window, async move |_this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
@@ -108,6 +109,7 @@ impl SwitchHostsApp {
                         }
                         if let Some(profiles) = profiles {
                             this.store.replace_profiles(profiles);
+                            this.tile_paths.borrow_mut().clear();
                         }
                         this.select(Selection::System, window, cx);
                         this.store_changed(window, cx);

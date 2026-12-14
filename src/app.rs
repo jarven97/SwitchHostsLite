@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -48,6 +49,8 @@ const EDITOR_CONTEXT: &str = "Input && mode == editor";
 const AUTO_APPLY_DELAY: Duration = Duration::from_millis(1000);
 /// Typing is written to disk once it pauses this long.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// Profile icon recomposition waits this long after the last color tick.
+const TILE_REFRESH_DELAY: Duration = Duration::from_millis(150);
 /// How often the open browser view re-probes browser processes.
 const RUNNING_POLL: Duration = Duration::from_secs(2);
 /// How often remote items are scanned for a due refresh.
@@ -152,7 +155,9 @@ pub struct SwitchHostsApp {
     launched: HashMap<String, u32>,
     /// Profiles whose own browser instance is detected externally.
     profile_procs: HashSet<String>,
-    /// Bumped when the browser view opens, so older polling loops stop.
+    /// Whether the main window is currently active (foreground/focused).
+    window_active: bool,
+    /// Bumped when the browser view opens or polling pauses, so older loops stop.
     running_generation: u64,
     /// Remote items with a fetch in flight.
     refreshing: HashSet<String>,
@@ -178,10 +183,22 @@ pub struct SwitchHostsApp {
     rules: Cell<Option<usize>>,
     /// Cached per-profile mapping count and launch block status.
     profile_metrics: RefCell<HashMap<String, ProfileMetrics>>,
+    /// Cached per-item non-comment rule count.
+    item_rules: RefCell<HashMap<String, usize>>,
+    /// Cached `tile::ensure` paths per profile (including `None` on missing browser).
+    tile_paths: RefCell<HashMap<String, Option<PathBuf>>>,
+    /// Whether the local editor has unsynced text not yet copied to `self.store`.
+    editor_dirty: bool,
     /// Whether the store has edits not yet written to disk.
     save_pending: bool,
+    /// Monotonic counter so background saves never overwrite newer snapshots.
+    save_seq: u64,
     /// Bumped on every deferred save so only the last timer writes.
     save_generation: u64,
+    /// Profiles waiting for a debounced icon recomposite after color drags.
+    dirty_tiles: HashSet<String>,
+    /// Bumped when scheduling a debounced tile refresh.
+    tile_refresh_generation: u64,
     /// Bumped on every edit so stale auto-apply timers do nothing.
     edit_generation: u64,
     /// Bumped on every store change, so a failed write only rolls back when
@@ -207,19 +224,14 @@ impl SwitchHostsApp {
         }
 
         let mut subscriptions = vec![
-            cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
+            cx.subscribe_in(&editor, window, |this, _editor, event, window, cx| {
                 if let InputEvent::Change = event
-                    && let Some(item) = this.selected_item_mut()
+                    && let Some(item) = this.selected_item()
                     && item.kind == ItemKind::Local
                 {
-                    item.content = editor.read(cx).text().to_string();
                     let id = item.id.clone();
+                    this.editor_dirty = true;
                     this.revision += 1;
-                    this.rules.set(None);
-                    this.profile_metrics.borrow_mut().clear();
-                    if this.store.is_effective(&id) {
-                        this.applied.set(None);
-                    }
                     this.persist_later(cx);
                     this.schedule_auto_apply(id, window, cx);
                 }
@@ -229,11 +241,13 @@ impl SwitchHostsApp {
                     preferences::apply_theme(window.appearance(), cx);
                 }
             }),
-            // Pick up changes other programs made to the system hosts.
+            // Pick up changes other programs made to the system hosts, and pause
+            // browser process polling while the window is in the background.
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                this.window_active = window.is_window_active();
+                if this.window_active {
                     if this.in_browser_view() {
-                        this.refresh_running(cx);
+                        this.start_running_poll(cx);
                     }
                     if this.reload_system_hosts(false) {
                         if this.selected == Selection::System {
@@ -241,21 +255,26 @@ impl SwitchHostsApp {
                         }
                         cx.notify();
                     }
+                } else {
+                    this.running_generation += 1;
                 }
             }),
-            cx.on_app_quit(|this, _| {
-                this.flush_save();
+            cx.on_app_quit(|this, cx| {
+                this.flush_save(cx);
                 async {}
             }),
         ];
 
         #[cfg(any(target_os = "macos", windows))]
         subscriptions.push(cx.observe_global::<tray::HiddenState>(|this, cx| {
-            if !tray::is_hidden(cx) {
+            if tray::is_hidden(cx) {
+                this.running_generation += 1;
+            } else {
                 this.start_running_poll(cx);
             }
         }));
         let settings = Settings::global(cx);
+        let window_active = window.is_window_active();
 
         let mut app = Self {
             store,
@@ -274,6 +293,7 @@ impl SwitchHostsApp {
             history_scope: HistoryScope::Hosts,
             launched: HashMap::new(),
             profile_procs: HashSet::new(),
+            window_active,
             running_generation: 0,
             refreshing: HashSet::new(),
             launching: HashSet::new(),
@@ -289,8 +309,14 @@ impl SwitchHostsApp {
             applied: Cell::new(None),
             rules: Cell::new(None),
             profile_metrics: RefCell::new(HashMap::new()),
+            item_rules: RefCell::new(HashMap::new()),
+            tile_paths: RefCell::new(HashMap::new()),
+            editor_dirty: false,
             save_pending: false,
+            save_seq: 0,
             save_generation: 0,
+            dirty_tiles: HashSet::new(),
+            tile_refresh_generation: 0,
             edit_generation: 0,
             revision: 0,
             focus_handle: cx.focus_handle(),
@@ -418,6 +444,26 @@ impl SwitchHostsApp {
         applied
     }
 
+    /// Cached non-comment rule count for `item`.
+    pub(super) fn item_rule_count(&self, item: &Item) -> usize {
+        if let Some(&count) = self.item_rules.borrow().get(&item.id) {
+            return count;
+        }
+        let count = store::count_rules(&item.content);
+        self.item_rules.borrow_mut().insert(item.id.clone(), count);
+        count
+    }
+
+    /// Cached profile picture path (`None` when the browser executable is missing).
+    pub(super) fn profile_tile(&self, profile: &BrowserProfile) -> Option<PathBuf> {
+        if let Some(cached) = self.tile_paths.borrow().get(&profile.id) {
+            return cached.clone();
+        }
+        let path = crate::tile::ensure(profile);
+        self.tile_paths.borrow_mut().insert(profile.id.clone(), path.clone());
+        path
+    }
+
     /// Number of rules in what the current selection stands for.
     fn rule_count(&self) -> usize {
         if let Some(rules) = self.rules.get() {
@@ -425,7 +471,7 @@ impl SwitchHostsApp {
         }
         let rules = match self.current() {
             Current::System => store::count_rules(&self.system_hosts),
-            Current::Item(item) if item.kind.has_content() => store::count_rules(&item.content),
+            Current::Item(item) if item.kind.has_content() => self.item_rule_count(item),
             Current::Item(item) => store::count_rules(&self.store.content_of(item, false)),
             Current::Browser(profile) => self.profile_metrics(profile).mappings,
             Current::TrashProfile(trash) => {
@@ -442,14 +488,51 @@ impl SwitchHostsApp {
         self.applied.set(None);
         self.rules.set(None);
         self.profile_metrics.borrow_mut().clear();
+        self.item_rules.borrow_mut().clear();
     }
 
-    /// Write the store to disk now.
-    fn persist(&mut self, cx: &mut Context<Self>) {
-        self.save_pending = false;
-        if let Err(err) = self.store.save() {
-            eprintln!("save failed: {err:#}");
+    /// Copy any pending local-editor text into `self.store` before reading or
+    /// saving the store.
+    pub(super) fn sync_editor(&mut self, cx: &App) {
+        if !self.editor_dirty {
+            return;
         }
+        self.editor_dirty = false;
+        let text = self.editor.read(cx).text().to_string();
+        if let Some(item) = self.selected_item_mut()
+            && item.kind == ItemKind::Local
+            && item.content != text
+        {
+            let id = item.id.clone();
+            item.content = text;
+            self.rules.set(None);
+            self.item_rules.borrow_mut().remove(&id);
+            self.profile_metrics.borrow_mut().clear();
+            if self.store.is_effective(&id) {
+                self.applied.set(None);
+            }
+        }
+    }
+
+    /// Snapshot the store and write it on the background executor.
+    fn spawn_save(&mut self, cx: &mut Context<Self>) {
+        self.save_seq += 1;
+        let seq = self.save_seq;
+        let snapshot = self.store.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = snapshot.save_if_latest(seq) {
+                    eprintln!("save failed: {err:#}");
+                }
+            })
+            .detach();
+    }
+
+    /// Write the store to disk asynchronously.
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.sync_editor(cx);
+        self.save_pending = false;
+        self.spawn_save(cx);
         self.invalidate();
         cx.notify();
     }
@@ -461,9 +544,10 @@ impl SwitchHostsApp {
         let generation = self.save_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            this.update(cx, |this, _| {
+            this.update(cx, |this, cx| {
                 if this.save_generation == generation {
-                    this.flush_save();
+                    this.flush_save_async(cx);
+                    cx.notify();
                 }
             })
             .ok();
@@ -472,13 +556,28 @@ impl SwitchHostsApp {
         cx.notify();
     }
 
-    fn flush_save(&mut self) {
+    pub(super) fn flush_save_async(&mut self, cx: &mut Context<Self>) {
+        self.sync_editor(cx);
         if !self.save_pending {
             return;
         }
         self.save_pending = false;
-        if let Err(err) = self.store.save() {
-            eprintln!("save failed: {err:#}");
+        self.spawn_save(cx);
+    }
+
+    fn flush_save(&mut self, cx: &App) {
+        self.sync_editor(cx);
+        for id in self.dirty_tiles.drain() {
+            crate::tile::remove(&id);
+        }
+        if self.save_pending {
+            self.save_pending = false;
+            self.save_seq += 1;
+            if let Err(err) = self.store.save_sync(self.save_seq) {
+                eprintln!("save failed: {err:#}");
+            }
+        } else {
+            Store::wait_pending_saves();
         }
     }
 
@@ -506,11 +605,13 @@ impl SwitchHostsApp {
     /// Mutate the store. A change of the enabled content is written right
     /// away, asking for privileges when needed.
     fn mutate(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Store)) {
+        self.sync_editor(cx);
         let before = self.store.enabled_content();
         f(&mut self.store);
         self.store_changed(window, cx);
-        if self.store.enabled_content() != before {
-            self.apply(None, true, window, cx);
+        let after = self.store.enabled_content();
+        if after != before {
+            self.apply(Some(after), None, true, window, cx);
         }
     }
 
@@ -527,6 +628,7 @@ impl SwitchHostsApp {
         if self.selected == selection {
             return;
         }
+        self.sync_editor(cx);
         if !matches!(selection, Selection::Trash(_)) {
             self.last_list_selection = selection.clone();
         }
@@ -537,6 +639,7 @@ impl SwitchHostsApp {
         self.selected = selection;
         self.rules.set(None);
         if self.in_browser_view() {
+            self.window_active = window.is_window_active();
             self.refresh_profile_inputs(window, cx);
             if !was_browser {
                 self.start_running_poll(cx);

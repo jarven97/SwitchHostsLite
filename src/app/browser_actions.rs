@@ -18,6 +18,62 @@ fn probe_running(profiles: Vec<BrowserProfile>) -> HashSet<String> {
     browser::running_profiles(&profiles, &store::data_dir(), &std::env::temp_dir())
 }
 
+/// Wait for a spawned browser (plus any Windows relaunch) on a dedicated OS
+/// thread so GPUI's background executor stays free, then read back its identity
+/// and remove any ephemeral directory.
+fn wait_for_browser_exit(
+    profile: BrowserProfile,
+    mut child: std::process::Child,
+    udd: Option<std::path::PathBuf>,
+    cleanup: Option<std::path::PathBuf>,
+    pipe: Option<crate::dock::Pipe>,
+) -> (Option<String>, Option<[u8; 3]>) {
+    let started = std::time::Instant::now();
+    // Chrome quits when the debugging pipe reaches EOF.
+    let _pipe = pipe;
+    let _ = child.wait();
+    // Windows Edge/Chromium shims may exit immediately while handing off to a
+    // new process owning the user-data-dir.
+    #[cfg(windows)]
+    if let Some(dir) = udd.as_deref() {
+        let mut prev_pid = child.id();
+        let mut relaunched_pid = crate::windows::singleton_pid(dir);
+        if relaunched_pid.is_none() && started.elapsed() < std::time::Duration::from_secs(5) {
+            for _ in 0..15 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                relaunched_pid = crate::windows::singleton_pid(dir);
+                if relaunched_pid.is_some() {
+                    break;
+                }
+            }
+        }
+        for _ in 0..3 {
+            let Some(next_pid) = relaunched_pid.filter(|pid| *pid != prev_pid) else {
+                break;
+            };
+            prev_pid = next_pid;
+            crate::windows::wait_for_exit_forever(next_pid);
+            relaunched_pid = crate::windows::singleton_pid(dir);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (&started, &udd);
+    // Read back the identity the browser now holds, so a rename or recolor done
+    // inside it can be adopted. Only an independent profile keeps a directory
+    // to read; an ephemeral one is removed below.
+    let identity = if profile.mode == browser::ProfileMode::Independent {
+        browser::user_data_dir(&profile, &store::data_dir(), &std::env::temp_dir())
+            .map(|dir| browser::read_identity(&dir))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    if let Some(dir) = cleanup {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    identity
+}
+
 impl SwitchHostsApp {
     /// Cached mapping count and block status for `profile`.
     pub(super) fn profile_metrics(&self, profile: &BrowserProfile) -> ProfileMetrics {
@@ -54,6 +110,13 @@ impl SwitchHostsApp {
 
     /// Probe browser processes off the render path; results are cached.
     pub(super) fn refresh_running(&mut self, cx: &mut Context<Self>) {
+        if self.store.profiles.is_empty() {
+            if !self.profile_procs.is_empty() {
+                self.profile_procs.clear();
+                cx.notify();
+            }
+            return;
+        }
         let profiles = self.store.profiles.clone();
         cx.spawn(async move |this, cx| {
             let procs = cx
@@ -61,18 +124,20 @@ impl SwitchHostsApp {
                 .spawn(async move { probe_running(profiles) })
                 .await;
             this.update(cx, |this, cx| {
-                this.profile_procs = procs;
-                cx.notify();
+                if this.profile_procs != procs {
+                    this.profile_procs = procs;
+                    cx.notify();
+                }
             })
             .ok();
         })
         .detach();
     }
 
-    /// Keep probing while the visible browser view is open, so quitting a
-    /// browser outside the app shows up without switching windows first.
+    /// Keep probing while the visible, active browser view is open, so quitting
+    /// a browser outside the app shows up without switching windows first.
     pub(super) fn start_running_poll(&mut self, cx: &mut Context<Self>) {
-        if !self.in_browser_view() || tray::is_hidden(cx) {
+        if !self.in_browser_view() || !self.window_active || tray::is_hidden(cx) {
             return;
         }
         self.refresh_running(cx);
@@ -85,16 +150,25 @@ impl SwitchHostsApp {
                     let hidden = tray::is_hidden(cx);
                     this.update(cx, |this, _| {
                         let active = this.in_browser_view()
+                            && this.window_active
                             && this.running_generation == generation
                             && !hidden;
                         // Superseded loops only exit; starting a poll owns the generation.
-                        (active, this.store.profiles.clone())
+                        let profiles = if active {
+                            this.store.profiles.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        (active, profiles)
                     })
                 }) else {
                     break;
                 };
-                if !active {
-                    break;
+                if !active || profiles.is_empty() {
+                    if !active {
+                        break;
+                    }
+                    continue;
                 }
                 let procs = cx
                     .background_executor()
@@ -102,9 +176,10 @@ impl SwitchHostsApp {
                     .await;
                 let Ok(still_active) = this.update(cx, |this, cx| {
                     let active = this.in_browser_view()
+                        && this.window_active
                         && this.running_generation == generation
                         && !tray::is_hidden(cx);
-                    if active {
+                    if active && this.profile_procs != procs {
                         this.profile_procs = procs;
                         cx.notify();
                     }
@@ -148,6 +223,7 @@ impl SwitchHostsApp {
         if let Some(profile) = self.store.profile(&id) {
             tile::refresh(profile);
         }
+        self.tile_paths.borrow_mut().remove(&id);
         self.store_changed(window, cx);
         self.select(Selection::Browser(Some(id)), window, cx);
         // Like the list's other add flows, the new name is visible and ready to
@@ -175,6 +251,7 @@ impl SwitchHostsApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(copy) = self.store.duplicate_profile(&id) {
+            self.tile_paths.borrow_mut().remove(&copy);
             self.store_changed(window, cx);
             self.select(Selection::Browser(Some(copy)), window, cx);
         }
@@ -201,6 +278,7 @@ impl SwitchHostsApp {
                     let id = id.clone();
                     view.update(cx, |this, cx| {
                         this.store.delete_profile(&id);
+                        this.tile_paths.borrow_mut().remove(&id);
                         this.store_changed(window, cx);
                     });
                     true
@@ -224,8 +302,14 @@ impl SwitchHostsApp {
         let maps = browser::mappings(&self.store.switched_content(&profile.switches));
         let mark = browser::mark_color(&profile);
         let has_mark = browser::has_tile_mark(&profile);
+        if self.dirty_tiles.contains(&id) {
+            self.refresh_profile_tile_for(&id, cx);
+        }
         // Composite on the main thread; launching only reads the cached picture.
         let tile = has_mark.then(|| tile::ensure(&profile)).flatten();
+        if has_mark {
+            self.tile_paths.borrow_mut().insert(id.clone(), tile.clone());
+        }
         cx.spawn_in(window, async move |this, cx| {
             let launch_id = id.clone();
             let result = cx
@@ -310,69 +394,20 @@ impl SwitchHostsApp {
                 cx.notify();
             })
             .ok();
-            // Wait for the browser itself, so the running mark clears on exit
-            // and an ephemeral profile's directory is removed afterwards.
-            if let Ok((profile, mut child, udd, cleanup, pipe)) = result {
+            // Wait for the browser itself on a dedicated OS thread so GPUI's
+            // background executor is never occupied by long-lived browsers.
+            if let Ok((profile, child, udd, cleanup, pipe)) = result {
                 let id = profile.id.clone();
-                let independent = profile.mode == browser::ProfileMode::Independent;
-                let identity = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let started = std::time::Instant::now();
-                        // Chrome quits when the debugging pipe reaches EOF.
-                        let _pipe = pipe;
-                        let _ = child.wait();
-                        // Windows Edge/Chromium shims may exit immediately while
-                        // handing off to a new process owning the user-data-dir.
-                        #[cfg(windows)]
-                        if let Some(dir) = udd.as_deref() {
-                            let mut prev_pid = child.id();
-                            let mut relaunched_pid = crate::windows::singleton_pid(dir);
-                            if relaunched_pid.is_none()
-                                && started.elapsed() < std::time::Duration::from_secs(5)
-                            {
-                                for _ in 0..15 {
-                                    std::thread::sleep(std::time::Duration::from_millis(200));
-                                    relaunched_pid = crate::windows::singleton_pid(dir);
-                                    if relaunched_pid.is_some() {
-                                        break;
-                                    }
-                                }
-                            }
-                            for _ in 0..3 {
-                                let Some(next_pid) =
-                                    relaunched_pid.filter(|pid| *pid != prev_pid)
-                                else {
-                                    break;
-                                };
-                                prev_pid = next_pid;
-                                crate::windows::wait_for_exit_forever(next_pid);
-                                relaunched_pid = crate::windows::singleton_pid(dir);
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        let _ = (&started, &udd);
-                        // Read back the identity the browser now holds, so a
-                        // rename or recolor done inside it can be adopted. Only
-                        // an independent profile keeps a directory to read; an
-                        // ephemeral one is removed below.
-                        let identity = if independent {
-                            browser::user_data_dir(
-                                &profile,
-                                &store::data_dir(),
-                                &std::env::temp_dir(),
-                            )
-                            .map(|dir| browser::read_identity(&dir))
-                            .unwrap_or((None, None))
-                        } else {
-                            (None, None)
-                        };
-                        if let Some(dir) = cleanup {
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                        identity
+                let (tx, rx) = futures_channel::oneshot::channel();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("browser-wait".into())
+                    .spawn(move || {
+                        let _ = tx.send(wait_for_browser_exit(profile, child, udd, cleanup, pipe));
                     })
-                    .await;
+                {
+                    eprintln!("browser wait thread failed: {err}");
+                }
+                let identity = rx.await.unwrap_or((None, None));
                 this.update_in(cx, |this, window, cx| {
                     this.launched.remove(&id);
                     let (name, color) = identity;

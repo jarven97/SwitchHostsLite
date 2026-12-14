@@ -12,8 +12,8 @@ use std::process::Command;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub use browser_win::{
-    close_browser_windows, hand_off_window_icon, singleton_pid, wait_for_exit,
-    wait_for_exit_forever,
+    close_browser_windows, hand_off_window_icon, is_singleton_running, singleton_pid,
+    wait_for_exit, wait_for_exit_forever,
 };
 pub use picker::prompt_for_image;
 

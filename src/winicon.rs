@@ -74,9 +74,7 @@ pub fn compose(profile: &BrowserProfile, accent: [u8; 3], path: &Path) -> Option
 /// Encode an RGBA canvas as PNG bytes.
 fn encode_png(canvas: &RgbaImage) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas.clone())
-        .write_to(&mut out, image::ImageFormat::Png)
-        .ok()?;
+    canvas.write_to(&mut out, image::ImageFormat::Png).ok()?;
     Some(out.into_inner())
 }
 
@@ -107,6 +105,9 @@ pub(crate) fn ensure_ico(png_path: &Path, ico_path: &Path) -> Option<()> {
 /// Scale a picture to fit the 256 px square, centred on transparency.
 pub(crate) fn fit(source: &RgbaImage) -> RgbaImage {
     let (width, height) = source.dimensions();
+    if width == SIDE && height == SIDE {
+        return source.clone();
+    }
     if width == 0 || height == 0 {
         return RgbaImage::from_pixel(SIDE, SIDE, Rgba([0, 0, 0, 0]));
     }
@@ -531,5 +532,15 @@ mod tests {
         assert_eq!(u16::from_le_bytes([wrapped[4], wrapped[5]]), 1);
         assert_eq!(u32::from_le_bytes([wrapped[14], wrapped[15], wrapped[16], wrapped[17]]), 4);
         assert_eq!(u32::from_le_bytes([wrapped[18], wrapped[19], wrapped[20], wrapped[21]]), 22);
+    }
+
+    #[test]
+    fn fit_keeps_exact_size_and_encode_png_writes_header() {
+        let img = RgbaImage::from_pixel(SIDE, SIDE, Rgba([10, 20, 30, 40]));
+        let fitted = fit(&img);
+        assert_eq!(fitted.dimensions(), (SIDE, SIDE));
+        assert_eq!(fitted.get_pixel(0, 0).0, [10, 20, 30, 40]);
+        let png = encode_png(&fitted).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 }
