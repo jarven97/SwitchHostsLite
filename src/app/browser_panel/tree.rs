@@ -13,7 +13,7 @@ use super::block_label;
 use crate::app::SwitchHostsApp;
 use crate::app::tree_row::{self, RowState};
 use crate::browser::{BrowserProfile, RevKind};
-use crate::store::{self, Item, ItemKind};
+use crate::store::{Item, ItemKind};
 
 impl SwitchHostsApp {
     pub(in crate::app) fn render_profile_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -148,7 +148,7 @@ impl SwitchHostsApp {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t!("mappings_count", count = store::count_rules(&item.content)))
+                    .child(t!("mappings_count", count = self.item_rule_count(item)))
                     .into_any_element()
             });
             let collapse_id = item.id.clone();
@@ -209,6 +209,6 @@ impl SwitchHostsApp {
             }
             None => profile.collapsed.push(id.to_string()),
         }
-        self.persist(cx);
+        self.persist_later(cx);
     }
 }

@@ -28,6 +28,31 @@ use crate::store::{FolderMode, Item, ItemKind};
 const KINDS: [ItemKind; 4] = [ItemKind::Local, ItemKind::Remote, ItemKind::Group, ItemKind::Folder];
 const FOLDER_MODES: [FolderMode; 3] = [FolderMode::Default, FolderMode::Single, FolderMode::Multi];
 
+/// Fields copied from an existing `Item` when opening the edit sheet, omitting
+/// large `content` and `children` subtrees.
+#[derive(Default)]
+struct DraftTemplate {
+    kind: ItemKind,
+    title: String,
+    url: String,
+    refresh_interval: u64,
+    folder_mode: FolderMode,
+    include: Vec<String>,
+}
+
+impl From<&Item> for DraftTemplate {
+    fn from(item: &Item) -> Self {
+        Self {
+            kind: item.kind,
+            title: item.title.clone(),
+            url: item.url.clone(),
+            refresh_interval: item.refresh_interval,
+            folder_mode: item.folder_mode,
+            include: item.include.clone(),
+        }
+    }
+}
+
 /// State of the add / edit sheet while it is open.
 pub(super) struct EditDraft {
     /// `None` when adding a new item.
@@ -49,21 +74,21 @@ impl SwitchHostsApp {
             Some(item) => self.store.parent_of(&item.id).flatten(),
             None => None,
         };
-        self.open_draft(None, Item::default(), parent_id, window, cx);
+        self.open_draft(None, DraftTemplate::default(), parent_id, window, cx);
     }
 
     pub(super) fn open_edit_sheet(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.store.find(&id).cloned() else {
+        let Some(template) = self.store.find(&id).map(DraftTemplate::from) else {
             return;
         };
-        self.open_draft(Some(id), item, None, window, cx);
+        self.open_draft(Some(id), template, None, window, cx);
     }
 
     /// Open the sheet with fields taken from `template`.
     fn open_draft(
         &mut self,
         id: Option<String>,
-        template: Item,
+        template: DraftTemplate,
         parent_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,

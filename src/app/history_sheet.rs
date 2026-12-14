@@ -35,14 +35,37 @@ impl SwitchHostsApp {
             Selection::Browser(Some(id)) => HistoryScope::Profile(id.clone()),
             _ => HistoryScope::Hosts,
         };
-        self.history = matches!(self.history_scope, HistoryScope::Hosts).then(History::load);
-        self.history_selected = self.history_rows(false).first().map(|row| row.id.clone());
+        let is_hosts = matches!(self.history_scope, HistoryScope::Hosts);
+        self.history = None;
+        self.history_selected = if is_hosts {
+            None
+        } else {
+            self.history_rows(false).first().map(|row| row.id.clone())
+        };
         self.history_editor = Some(Self::new_editor(String::new(), window, cx));
         self.refresh_history_editor(window, cx);
         let view = cx.entity();
         window.open_sheet(cx, move |sheet, window, cx| {
             Self::render_history_sheet(&view, sheet, window, cx)
         });
+        if is_hosts {
+            cx.spawn_in(window, async move |this, cx| {
+                let history = cx
+                    .background_executor()
+                    .spawn(async move { History::load() })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    if this.history_editor.is_some() && this.history_scope == HistoryScope::Hosts {
+                        this.history = Some(history);
+                        this.history_selected =
+                            this.history_rows(false).first().map(|row| row.id.clone());
+                        this.refresh_history_editor(window, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// Drop the history and its editor, which are only needed while the sheet is open.
@@ -194,6 +217,8 @@ impl SwitchHostsApp {
         profile.apply_snapshot(&snapshot);
         crate::tile::refresh(profile);
         crate::tile::invalidate_preview(profile_id, cx);
+        self.dirty_tiles.remove(profile_id);
+        self.tile_paths.borrow_mut().remove(profile_id);
         self.persist(cx);
         self.refresh_profile_inputs(window, cx);
         self.history_selected = self.history_rows(false).first().map(|row| row.id.clone());
@@ -213,14 +238,22 @@ impl SwitchHostsApp {
                 .background_executor()
                 .spawn(async move {
                     let previous = hosts::read_system();
-                    hosts::write_raw(&to_write).map(|()| previous)
+                    hosts::write_raw(&to_write)?;
+                    if previous != to_write
+                        && let Err(err) = History::record_on_disk(&previous, &to_write)
+                    {
+                        eprintln!("save history failed: {err:#}");
+                    }
+                    Ok::<_, anyhow::Error>(previous)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.applying = false;
                 match result {
                     Ok(previous) => {
-                        this.record_history(&previous, &content);
+                        if let Some(history) = &mut this.history {
+                            history.record_change(&previous, &content);
+                        }
                         this.history_selected = this.history_entries().first().map(|e| e.id.clone());
                         this.refresh_history_editor(window, cx);
                         window.push_notification(Notification::success(t!("history_restored")), cx);
@@ -242,7 +275,14 @@ impl SwitchHostsApp {
             HistoryScope::Hosts => {
                 if let Some(history) = &mut self.history {
                     history.remove(&id);
-                    history.save().ok();
+                    let snapshot = history.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(err) = snapshot.save() {
+                                eprintln!("save history failed: {err:#}");
+                            }
+                        })
+                        .detach();
                 }
             }
             HistoryScope::Profile(profile_id) => {
@@ -270,7 +310,14 @@ impl SwitchHostsApp {
                             HistoryScope::Hosts => {
                                 if let Some(history) = &mut this.history {
                                     history.entries.clear();
-                                    history.save().ok();
+                                    let snapshot = history.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            if let Err(err) = snapshot.save() {
+                                                eprintln!("save history failed: {err:#}");
+                                            }
+                                        })
+                                        .detach();
                                 }
                             }
                             HistoryScope::Profile(profile_id) => {

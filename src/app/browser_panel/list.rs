@@ -118,7 +118,7 @@ impl SwitchHostsApp {
             }));
 
         let select_id = id.clone();
-        let icon = crate::tile::ensure(profile);
+        let icon = self.profile_tile(profile);
         // The badge already carries the color, so a dot would repeat it —
         // except on a custom picture (no badge) and where nothing composites an
         // icon at all.

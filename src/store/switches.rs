@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::tree::{node, node_mut, path_of};
 use super::{FolderMode, Item, ItemKind, Store};
@@ -55,6 +55,33 @@ impl Store {
                 cascade(sibling, false);
             }
         }
+    }
+
+    /// Snapshot every item's own `on` flag for lightweight rollback.
+    pub fn switch_snapshot(&self) -> Vec<(String, bool)> {
+        fn walk(items: &[Item], out: &mut Vec<(String, bool)>) {
+            for item in items {
+                out.push((item.id.clone(), item.on));
+                walk(&item.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.items, &mut out);
+        out
+    }
+
+    /// Restore `on` flags captured by [`Store::switch_snapshot`].
+    pub fn restore_switches(&mut self, snapshot: &[(String, bool)]) {
+        fn walk(items: &mut [Item], states: &HashMap<&str, bool>) {
+            for item in items {
+                if let Some(&on) = states.get(item.id.as_str()) {
+                    item.on = on;
+                }
+                walk(&mut item.children, states);
+            }
+        }
+        let states: HashMap<&str, bool> = snapshot.iter().map(|(id, on)| (id.as_str(), *on)).collect();
+        walk(&mut self.items, &states);
     }
 
     /// Content contributed by a group: its included items, in order.
@@ -315,6 +342,29 @@ mod tests {
         item.content = "1.1.1.1 remote".into();
         item.on = on;
         item
+    }
+
+    #[test]
+    fn switch_snapshot_restores_nested_on_flags() {
+        let mut store = make_store(
+            vec![
+                local("a", "1.1.1.1 a\n", true),
+                folder(
+                    "f",
+                    FolderMode::Multi,
+                    false,
+                    vec![local("b", "1.1.1.1 b\n", false), local("c", "1.1.1.1 c\n", true)],
+                ),
+            ],
+            true,
+        );
+        let snapshot = store.switch_snapshot();
+        switch(&mut store, "a", false);
+        switch(&mut store, "b", true);
+        assert_eq!(on_titles(&store), ["f", "b", "c"]);
+
+        store.restore_switches(&snapshot);
+        assert_eq!(on_titles(&store), ["a", "c"]);
     }
 
     #[test]

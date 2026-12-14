@@ -1,11 +1,12 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Mutex};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{data_dir, new_id, now, write_json};
+use super::{data_dir, new_id, now, write_json_compact};
 
 const HISTORY_LIMIT: usize = 50;
+static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -22,7 +23,7 @@ impl HistoryEntry {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
     pub entries: Vec<HistoryEntry>,
 }
@@ -32,15 +33,40 @@ impl History {
         data_dir().join("history.json")
     }
 
-    pub fn load() -> Self {
+    fn load_unlocked() -> Self {
         fs::read_to_string(Self::path())
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
+    fn save_unlocked(&self) -> Result<()> {
+        write_json_compact(&Self::path(), self)
+    }
+
+    pub fn load() -> Self {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        Self::load_unlocked()
+    }
+
     pub fn save(&self) -> Result<()> {
-        write_json(&Self::path(), self)
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        self.save_unlocked()
+    }
+
+    /// Record a change directly to `history.json` under the history lock,
+    /// designed to run on a background thread.
+    pub fn record_on_disk(previous: &str, next: &str) -> Result<bool> {
+        if previous == next {
+            return Ok(false);
+        }
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let mut history = Self::load_unlocked();
+        if !history.record_change(previous, next) {
+            return Ok(false);
+        }
+        history.save_unlocked()?;
+        Ok(true)
     }
 
     /// Record a write of the system hosts from `previous` to `next`: both are

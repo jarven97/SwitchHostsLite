@@ -356,6 +356,7 @@ impl SwitchHostsApp {
     /// Restoring can change the enabled content through a group including it.
     pub(super) fn restore_trash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(profile_id) = self.store.restore_profile(&id) {
+            self.tile_paths.borrow_mut().remove(&profile_id);
             self.store_changed(window, cx);
             self.select(Selection::Browser(Some(profile_id)), window, cx);
         } else {
@@ -384,8 +385,12 @@ impl SwitchHostsApp {
                             Some(id) => {
                                 this.store.purge(id);
                                 this.store.purge_profile(id);
+                                this.tile_paths.borrow_mut().remove(id);
                             }
-                            None => this.store.purge_all_trash(),
+                            None => {
+                                this.store.purge_all_trash();
+                                this.tile_paths.borrow_mut().clear();
+                            }
                         }
                         this.store_changed(window, cx);
                     });

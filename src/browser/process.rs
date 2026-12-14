@@ -32,7 +32,7 @@ pub fn default_running(kind: BrowserKind) -> bool {
     #[cfg(windows)]
     {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        crate::windows::singleton_pid(&default_user_data_dir(kind, &local)).is_some()
+        crate::windows::is_singleton_running(&default_user_data_dir(kind, &local))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -46,6 +46,9 @@ pub fn default_running(kind: BrowserKind) -> bool {
 /// profile's user-data-dir: macOS matches it in process command lines, Windows
 /// probes Chromium's singleton message window / lockfile.
 pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path) -> HashSet<String> {
+    if profiles.is_empty() {
+        return HashSet::new();
+    }
     #[cfg(target_os = "macos")]
     {
         matching_profiles(&command_lines(), profiles, data_dir, tmp)
@@ -58,7 +61,7 @@ pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path
             .filter(|profile| {
                 let udd = user_data_dir(profile, data_dir, tmp)
                     .unwrap_or_else(|| default_user_data_dir(profile.browser, &local));
-                crate::windows::singleton_pid(&udd).is_some()
+                crate::windows::is_singleton_running(&udd)
             })
             .map(|profile| profile.id.clone())
             .collect()
@@ -411,6 +414,11 @@ mod tests {
         let helpers = "  101 chrome --type=renderer --user-data-dir=/data/p\n";
         assert_eq!(main_process_pids(helpers, "--user-data-dir=/data/p"), [101]);
         assert!(main_process_pids(ps, "--user-data-dir=/nope").is_empty());
+    }
+
+    #[test]
+    fn running_profiles_empty_slice_returns_empty() {
+        assert!(running_profiles(&[], Path::new("/data"), Path::new("/tmp")).is_empty());
     }
 
     #[test]
