@@ -15,7 +15,7 @@ dirs = "7.0.0"
 # Both image pickers hand their result back through a oneshot channel.
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
 # gpui-kit pins the matching gpui release and re-exports gpui + gpui-component + icons.
-gpui-kit = "0.10.0"
+gpui-kit = "1.0.0"
 # Same version as gpui-component's, so both share one global locale.
 rust-i18n = "4.2.4"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -76,17 +76,19 @@ panic = "abort"
 [profile.release.package."*"]
 opt-level = "s"
 
-[profile.release.package.gpui-pre]
+[profile.release.package.gpui]
 opt-level = 3
-[profile.release.package.gpui-pre-macos]
+[profile.release.package.gpui_platform]
 opt-level = 3
-[profile.release.package.gpui-pre-apple]
+[profile.release.package.gpui_platform_apple]
 opt-level = 3
-[profile.release.package.gpui-pre-windows]
+[profile.release.package.gpui_platform_macos]
 opt-level = 3
-[profile.release.package.gpui-pre-wgpu]
+[profile.release.package.gpui_platform_windows]
 opt-level = 3
-[profile.release.package.gpui-pre-sum-tree]
+[profile.release.package.gpui_renderer_wgpu]
+opt-level = 3
+[profile.release.package.gpui_sum_tree]
 opt-level = 3
 [profile.release.package.gpui-base]
 opt-level = 3
@@ -95,7 +97,5 @@ opt-level = 3
 [profile.release.package.taffy]
 opt-level = 3
 [profile.release.package.ropey]
-opt-level = 3
-[profile.release.package.rustybuzz]
 opt-level = 3
 
