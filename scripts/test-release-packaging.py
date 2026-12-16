@@ -129,9 +129,11 @@ class PackagingTests(unittest.TestCase):
         executable = self.directory / "switch-hosts-lite.exe"
         executable.write_bytes(pe)
         makensis = fake_bin / "makensis"
+        args_log = self.directory / "makensis-args.json"
         makensis.write_text(
             "#!/usr/bin/env python3\n"
-            "import pathlib, sys\n"
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
             "out = next(arg.split('=', 1)[1] for arg in sys.argv if arg.lstrip('/-').startswith('DOUT_FILE='))\n"
             "pathlib.Path(out).write_bytes(b'MZ installer')\n"
         )
@@ -154,6 +156,11 @@ class PackagingTests(unittest.TestCase):
             capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        nsis_args = json.loads(args_log.read_text())
+        self.assertIn("UTF8", nsis_args)
+        idx = nsis_args.index("UTF8")
+        self.assertGreater(idx, 0)
+        self.assertEqual(nsis_args[idx - 1].lstrip("/-"), "INPUTCHARSET")
         self.assertEqual((self.directory / "stage/SwitchHostsLite/switch-hosts-lite.exe").read_bytes(), bytes(pe))
         self.assertTrue((self.directory / "stage/SwitchHostsLite/LICENSE.txt").is_file())
         cargo_text = (ROOT / "Cargo.toml").read_text()

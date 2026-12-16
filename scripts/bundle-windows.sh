@@ -201,6 +201,7 @@ SETUP_WORK="$(mktemp -d "$SETUP_OUT/.SwitchHostsLite-nsis.XXXXXX")"
 TEMP_SETUP="$SETUP_WORK/$(basename "$SETUP")"
 if is_windows_host; then export MSYS_NO_PATHCONV=1; fi
 "$MAKENSIS_BIN" "$(makensis_flag V2)" \
+  "$(makensis_flag INPUTCHARSET)" "UTF8" \
   "$(makensis_flag "DVERSION=$VERSION")" \
   "$(makensis_flag "DVERSIONQUAD=$(version_quad "$VERSION")")" \
   "$(makensis_flag "DAPP_SRC=$(native_path "$STAGE/$BIN_NAME")")" \
