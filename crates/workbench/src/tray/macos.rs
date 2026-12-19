@@ -16,7 +16,7 @@ use rust_i18n::t;
 /// A template image: only the alpha channel (the shape) is used; AppKit
 /// tints it black in light mode and white in dark mode. The PNG is 36 px
 /// (@2x) for the ~18 pt menu bar.
-const ICON_PNG: &[u8] = include_bytes!("../../assets/tray-template.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../../assets/tray-template.png");
 const ICON_SIZE: f64 = 18.;
 
 struct Ivars {

@@ -67,7 +67,14 @@ impl SwitchHostsApp {
 
         // Windows: the bar's first control sits above the 40px icon sidebar,
         // so 8px padding puts the 24px button's centre on its 20px centre line.
-        TitleBar::new().h(TOP_BAR_HEIGHT).when(cfg!(windows), |this| this.pl(px(8.))).child(
+        // Host shells can pass `titlebar_height` / `titlebar_leading_inset` via `HostOptions`.
+        TitleBar::new()
+            .h(self.host_options.titlebar_height.unwrap_or(TOP_BAR_HEIGHT))
+            .when(cfg!(windows), |this| this.pl(px(8.)))
+            .when_some(self.host_options.resolved_titlebar_leading_inset(), |this, inset| {
+                this.pl(inset)
+            })
+            .child(
             h_flex()
                 .flex_1()
                 .h_full()

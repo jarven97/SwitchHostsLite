@@ -28,7 +28,7 @@ pub fn is_hidden(cx: &App) -> bool {
     cx.try_global::<HiddenState>().is_some_and(|state| state.0)
 }
 
-pub(crate) fn initially_hidden(launched_from_login: bool, start_in_tray: bool) -> bool {
+pub fn initially_hidden(launched_from_login: bool, start_in_tray: bool) -> bool {
     launched_from_login && start_in_tray
 }
 

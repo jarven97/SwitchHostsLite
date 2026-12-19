@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::new_id;
 
-pub use prefs::{read_identity, sync_prefs};
+pub use prefs::read_identity;
+#[cfg(any(target_os = "macos", windows))]
+pub use prefs::sync_prefs;
 pub use process::{clean_stale, default_running, running_profiles, spawn, stop};
 pub use rules::{
     Block, block_reason, build_cmd, ephemeral_dir, has_tile_mark, mappings, mark_color,
@@ -114,7 +116,7 @@ impl BrowserKind {
                 &std::env::var("LOCALAPPDATA").unwrap_or_default(),
             )
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Vec::new()
         }

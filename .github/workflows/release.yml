@@ -51,7 +51,8 @@ jobs:
           version="$(python3 - <<'PY'
           import tomllib
           with open("Cargo.toml", "rb") as manifest:
-              print(tomllib.load(manifest)["package"]["version"])
+              data = tomllib.load(manifest)
+              print(data.get("package", data.get("workspace", {}).get("package", {}))["version"])
           PY
           )"
           if [[ -z "$version" || "$TAG" != "v$version" ]]; then

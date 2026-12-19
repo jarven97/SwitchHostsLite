@@ -64,7 +64,16 @@ impl Lang {
 
     /// The language of the operating system's preferred locale.
     pub fn system() -> Self {
-        sys_locale::get_locale().map_or(Lang::En, |l| Lang::from_locale(&l))
+        #[cfg(not(target_family = "wasm"))]
+        {
+            sys_locale::get_locale().map_or(Lang::En, |l| Lang::from_locale(&l))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            web_sys::window()
+                .and_then(|w| w.navigator().language())
+                .map_or(Lang::En, |l| Lang::from_locale(&l))
+        }
     }
 
     /// The current UI language.

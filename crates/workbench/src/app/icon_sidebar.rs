@@ -9,6 +9,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
@@ -46,6 +47,9 @@ impl SwitchHostsApp {
             .py_2()
             .gap_1()
             .bg(sidebar)
+            .when_some(self.host_options.window_corner_radius, |this, radius| {
+                this.rounded_bl(radius)
+            })
             .border_r_1()
             .border_color(border)
             .child(
@@ -88,10 +92,15 @@ impl SwitchHostsApp {
                     .item(action(t!("menu_preferences"), Self::open_preferences))
                     .submenu(t!("theme"), window, cx, move |mut menu, _, _| {
                         for theme in ThemePref::ALL {
+                            let theme_view = submenu_view.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(preferences::theme_label(theme))
                                     .checked(theme == current)
-                                    .on_click(move |_, window, cx| preferences::set_theme(theme, window, cx)),
+                                    .on_click(move |_, window, cx| {
+                                        theme_view.update(cx, |this, cx| {
+                                            this.set_theme(theme, window, cx);
+                                        });
+                                    }),
                             );
                         }
                         let view = submenu_view.clone();

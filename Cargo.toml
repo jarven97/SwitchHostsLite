@@ -1,67 +1,28 @@
-[package]
-name = "switch-hosts-lite"
+[workspace]
+resolver = "2"
+members = [
+    "crates/workbench",
+    "app",
+]
+default-members = ["app"]
+
+[workspace.package]
 version = "0.0.5"
 edition = "2024"
 description = "A lightweight hosts switcher inspired by SwitchHosts"
 license = "Apache-2.0"
-# The updater reads GitHub releases of this repository (SHL_UPDATE_REPO=owner/repo
-# at build time overrides it).
 repository = "https://github.com/jarven97/SwitchHostsLite"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.104"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-dirs = "7.0.0"
-# Both image pickers hand their result back through a oneshot channel.
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
-# gpui-kit pins the matching gpui release and re-exports gpui + gpui-component + icons.
-gpui-kit = "1.0.0"
-# Same version as gpui-component's, so both share one global locale.
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 rust-i18n = "4.2.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-sys-locale = "0.3.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# The image picker is a hand-built `NSOpenPanel`: gpui's path prompt cannot
-# filter by type, so this one sets `allowedContentTypes` and completes through
-# a block.
-block2 = "0.6.2"
-objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton"] }
-objc2-foundation = "0.3.2"
-objc2-uniform-type-identifiers = "0.3.2"
-
-[target.'cfg(windows)'.dependencies]
-# Profile icons: the .exe's RT_GROUP_ICON is decoded (PNG or BMP entries) and
-# composited with the letter badge, then written back as a PNG.
-image = "0.25.10"
-# The tray reads the main window's HWND through gpui's HasWindowHandle impl;
-# already in the tree via gpui, so this adds no new copy.
-raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Environment",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
-    "Win32_System_RestartManager",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Controls_Dialogs",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-# Embeds assets/icon.ico into the exe when building on Windows.
-[target.'cfg(windows)'.build-dependencies]
-embed-resource = "3.0.12"
+switch-hosts-workbench = { path = "crates/workbench" }
 
 [profile.release]
 opt-level = 3
@@ -98,4 +59,3 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.ropey]
 opt-level = 3
-

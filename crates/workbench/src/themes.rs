@@ -17,7 +17,7 @@ const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
 
 macro_rules! bundled {
     ($($file:literal),* $(,)?) => {
-        &[$(($file, include_str!(concat!("../assets/themes/", $file)))),*]
+        &[$(($file, include_str!(concat!("../../../assets/themes/", $file)))),*]
     };
 }
 
@@ -70,6 +70,13 @@ pub fn load(cx: &mut App) {
 }
 
 /// The `*.json` files in `dir` with their content, in file name order.
+#[cfg(target_family = "wasm")]
+fn user_theme_files(_dir: &Path) -> Vec<(PathBuf, String)> {
+    Vec::new()
+}
+
+/// The `*.json` files in `dir` with their content, in file name order.
+#[cfg(not(target_family = "wasm"))]
 fn user_theme_files(dir: &Path) -> Vec<(PathBuf, String)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();

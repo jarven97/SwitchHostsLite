@@ -229,7 +229,7 @@ mod imp {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use anyhow::Result;
     use std::path::Path;

@@ -34,7 +34,7 @@ pub fn default_running(kind: BrowserKind) -> bool {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         crate::windows::is_singleton_running(&default_user_data_dir(kind, &local))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = kind;
         false
@@ -66,7 +66,7 @@ pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path
             .map(|profile| profile.id.clone())
             .collect()
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (profiles, data_dir, tmp);
         HashSet::new()
@@ -112,7 +112,7 @@ fn is_default_main(line: &str, kind: BrowserKind) -> bool {
     {
         line.to_lowercase().contains(&format!("\\{}", kind.exe_name()))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = kind;
         false
@@ -202,7 +202,7 @@ pub fn stop(
             .status()
             .is_ok_and(|status| status.success())
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (profile, data_dir, tmp, launched_pid, &user_data_arg);
         false

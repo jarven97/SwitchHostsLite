@@ -13,12 +13,15 @@ use gpui_kit::component::{
     notification::Notification,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::browser::{self, BrowserProfile};
 use crate::settings::{Settings, ThemePref};
 use crate::store::{History, Item, ItemKind, Store, TrashItem};
-use crate::{editor_ops, highlight, hosts, panels, store, tray};
+#[cfg(any(target_os = "macos", windows))]
+use crate::tray;
+use crate::{editor_ops, highlight, hosts, panels, store};
 
 mod backup;
 mod browser_actions;
@@ -34,6 +37,18 @@ mod right_panel;
 mod splitter;
 mod tree_row;
 mod ui_helpers;
+
+pub use preferences::{HostOptions, apply_locale_direct, apply_theme_direct};
+
+/// Lightweight snapshot of a hosts entry for host-level system trays (such as Playground Web OS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayHostItem {
+    pub id: String,
+    pub title: String,
+    pub on: bool,
+    pub is_folder: bool,
+    pub depth: usize,
+}
 
 use edit_sheet::EditDraft;
 use splitter::PanelEdge;
@@ -56,7 +71,7 @@ const RUNNING_POLL: Duration = Duration::from_secs(2);
 /// How often remote items are scanned for a due refresh.
 const REMOTE_POLL: Duration = Duration::from_secs(60);
 /// Height of the window title bar, which doubles as the main toolbar.
-pub(crate) const TOP_BAR_HEIGHT: Pixels = px(44.);
+pub const TOP_BAR_HEIGHT: Pixels = px(44.);
 
 /// Load the preferences and apply their language and theme.
 pub fn init(cx: &mut App) {
@@ -205,6 +220,7 @@ pub struct SwitchHostsApp {
     /// nothing changed meanwhile.
     revision: u64,
     focus_handle: FocusHandle,
+    host_options: HostOptions,
     /// Replaced whenever the Preferences dialog opens so selects never leak.
     preferences_subs: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -212,6 +228,14 @@ pub struct SwitchHostsApp {
 
 impl SwitchHostsApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(HostOptions::default(), window, cx)
+    }
+
+    pub fn new_with_options(
+        host_options: HostOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = Store::load();
         let system_stamp = hosts::system_stamp();
         let system_hosts = hosts::read_system();
@@ -220,7 +244,7 @@ impl SwitchHostsApp {
 
         // Re-apply once the window exists, since it knows the current appearance.
         if Settings::global(cx).theme == ThemePref::System {
-            preferences::apply_theme(window.appearance(), cx);
+            host_options.apply_theme(window.appearance(), cx);
         }
 
         let mut subscriptions = vec![
@@ -236,9 +260,9 @@ impl SwitchHostsApp {
                     this.schedule_auto_apply(id, window, cx);
                 }
             }),
-            cx.observe_window_appearance(window, |_, window, cx| {
+            cx.observe_window_appearance(window, |this, window, cx| {
                 if Settings::global(cx).theme == ThemePref::System {
-                    preferences::apply_theme(window.appearance(), cx);
+                    this.host_options.apply_theme(window.appearance(), cx);
                 }
             }),
             // Pick up changes other programs made to the system hosts, and pause
@@ -320,6 +344,7 @@ impl SwitchHostsApp {
             edit_generation: 0,
             revision: 0,
             focus_handle: cx.focus_handle(),
+            host_options,
             preferences_subs: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -785,6 +810,48 @@ impl SwitchHostsApp {
             self.open_add_sheet(window, cx);
         }
     }
+
+    /// Flat list of hosts items in display order for external tray menus.
+    pub fn tray_items(&self) -> Vec<TrayHostItem> {
+        let mut out = Vec::new();
+        fn walk(items: &[Item], depth: usize, out: &mut Vec<TrayHostItem>) {
+            for item in items {
+                out.push(TrayHostItem {
+                    id: item.id.clone(),
+                    title: ui_helpers::display_title(&item.title).to_string(),
+                    on: item.on,
+                    is_folder: item.kind == ItemKind::Folder,
+                    depth,
+                });
+                if !item.children.is_empty() {
+                    walk(&item.children, depth + 1, out);
+                }
+            }
+        }
+        walk(&self.store.items, 0, &mut out);
+        out
+    }
+
+    /// Count of currently enabled non-folder hosts items.
+    pub fn enabled_item_count(&self) -> usize {
+        fn count(items: &[Item]) -> usize {
+            items
+                .iter()
+                .map(|item| {
+                    let self_on = usize::from(item.on && item.kind != ItemKind::Folder);
+                    self_on + count(&item.children)
+                })
+                .sum()
+        }
+        count(&self.store.items)
+    }
+
+    /// Toggle a hosts item by its ID (used by external tray menus).
+    pub fn toggle_item_by_id(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(current_on) = self.store.find(&id).map(|item| item.on) {
+            self.toggle(id, !current_on, window, cx);
+        }
+    }
 }
 
 impl Render for SwitchHostsApp {
@@ -846,6 +913,9 @@ impl Render for SwitchHostsApp {
                 this.run_editor_op(editor_ops::delete_line, window, cx)
             }))
             .size_full()
+            .when_some(self.host_options.window_corner_radius, |this, radius| {
+                this.rounded(radius).overflow_hidden()
+            })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_mouse_move(cx.listener(Self::resize_panels))

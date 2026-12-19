@@ -49,10 +49,30 @@ jobs:
           cache-on-failure: true
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Clippy
-        run: cargo clippy --no-deps --locked --all-targets -- -D warnings
+        run: cargo clippy --no-deps --locked --workspace --all-targets -- -D warnings
+
+  wasm:
+    name: WebAssembly check (switch-hosts-workbench)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain + wasm32 target
+        shell: bash
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$channel" --profile minimal --target wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite-wasm
+          cache-on-failure: true
+
+      - name: Check switch-hosts-workbench on wasm32
+        run: cargo check --locked --target wasm32-unknown-unknown --lib -p switch-hosts-workbench
 
   packaging:
     name: Validate release scripts

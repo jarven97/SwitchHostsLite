@@ -33,7 +33,6 @@ pub(in crate::app) struct ProfileInputs {
     /// Whether the pointer is on the profile icon tile. Group hover alone only
     /// repaints when something else in the tile redraws; a real hover listener
     /// notifies on the entry itself.
-    #[cfg(any(target_os = "macos", windows))]
     pub(super) tile_hovered: Cell<bool>,
     _subscriptions: Vec<Subscription>,
 }
@@ -179,7 +178,6 @@ impl SwitchHostsApp {
             path_rev: false,
             color_rev: Cell::new(false),
             picker_open: Cell::new(false),
-            #[cfg(any(target_os = "macos", windows))]
             tile_hovered: Cell::new(false),
             _subscriptions: vec![name_sub, path_sub, color_sub],
         });
@@ -440,6 +438,7 @@ impl SwitchHostsApp {
         .detach();
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     fn choose_profile_image(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected_profile().map(|p| p.id.clone()) else {
             return;
@@ -477,6 +476,9 @@ impl SwitchHostsApp {
         })
         .detach();
     }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn choose_profile_image(&mut self, _cx: &mut Context<Self>) {}
 
     fn reset_profile_image(&mut self, cx: &mut Context<Self>) {
         if self.selected_profile().is_some_and(|p| !p.custom_image) {

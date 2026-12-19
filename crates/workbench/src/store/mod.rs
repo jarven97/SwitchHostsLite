@@ -152,11 +152,39 @@ fn default_true() -> bool {
 }
 
 pub fn data_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("SwitchHostsLite")
+    #[cfg(not(target_family = "wasm"))]
+    {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("SwitchHostsLite")
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        PathBuf::from("/virtual/switch-hosts-lite")
+    }
 }
 
+#[cfg(target_family = "wasm")]
+fn wasm_storage_key(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    format!("shl_v2_{name}")
+}
+
+#[cfg(target_family = "wasm")]
+pub fn reset_wasm_storage() {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        for prefix in ["shl_v1_", "shl_v2_"] {
+            for name in ["data.json", "settings.json", "history.json"] {
+                let _ = storage.remove_item(&format!("{prefix}{name}"));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -165,6 +193,15 @@ fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(target_family = "wasm")]
+fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes)?;
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(&wasm_storage_key(path), text);
+    }
+    Ok(())
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -183,14 +220,28 @@ static STORE_WRITE_LOCK: Mutex<u64> = Mutex::new(0);
 
 /// Read a JSON file, or `default()` when it is missing or unreadable.
 pub(crate) fn load_json<T: DeserializeOwned>(path: &Path, default: impl FnOnce() -> T) -> T {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
-            eprintln!("failed to parse {}: {err}", path.display());
-            // Keep the unreadable file, the next save would overwrite it.
-            fs::rename(path, path.with_extension("json.bak")).ok();
-            default()
-        }),
-        Err(_) => default(),
+    #[cfg(not(target_family = "wasm"))]
+    {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
+                eprintln!("failed to parse {}: {err}", path.display());
+                // Keep the unreadable file, the next save would overwrite it.
+                fs::rename(path, path.with_extension("json.bak")).ok();
+                default()
+            }),
+            Err(_) => default(),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let key = wasm_storage_key(path);
+        let saved = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item(&key).ok().flatten());
+        match saved {
+            Some(text) => serde_json::from_str(&text).unwrap_or_else(|_| default()),
+            None => default(),
+        }
     }
 }
 
@@ -203,13 +254,91 @@ impl Store {
         load_json(&Self::path(), Self::with_defaults)
     }
 
-    fn with_defaults() -> Self {
+    #[cfg(any(target_family = "wasm", test))]
+    fn wasm_demo_defaults() -> Self {
+        use crate::browser::{BrowserKind, BrowserProfile, ProfileMode, TILE_PALETTE};
+
+        let mut local_dev = Item::new(ItemKind::Local, "Local Dev");
+        local_dev.on = true;
+        local_dev.content =
+            "# Local web services\n127.0.0.1 app.local\n127.0.0.1 api.local\n127.0.0.1 admin.local\n"
+                .to_string();
+
+        let mut auth_svc = Item::new(ItemKind::Local, "Auth Service");
+        auth_svc.on = true;
+        auth_svc.content =
+            "127.0.0.1 auth.svc.local\n127.0.0.1 oauth.svc.local\n".to_string();
+
+        let mut gw_svc = Item::new(ItemKind::Local, "API Gateway");
+        gw_svc.on = true;
+        gw_svc.content = "127.0.0.1 gateway.svc.local\n".to_string();
+
+        let mut metrics = Item::new(ItemKind::Local, "Metrics");
+        metrics.on = false;
+        metrics.content =
+            "127.0.0.1 prometheus.local\n127.0.0.1 grafana.local\n".to_string();
+
+        let mut micro = Item::new(ItemKind::Folder, "Microservices");
+        micro.on = true;
+        micro.folder_mode = FolderMode::Multi;
+        let auth_id = auth_svc.id.clone();
+        let gw_id = gw_svc.id.clone();
+        micro.children = vec![auth_svc, gw_svc, metrics];
+
+        let mut staging = Item::new(ItemKind::Local, "Staging APIs");
+        staging.on = false;
+        staging.content =
+            "# Staging cluster\n10.20.30.40 staging.example.com\n10.20.30.41 api.staging.example.com\n"
+                .to_string();
+
+        let mut adblock = Item::new(ItemKind::Local, "Ad & Tracker Block");
+        adblock.on = false;
+        adblock.content =
+            "# Sinkhole demo\n0.0.0.0 ads.tracker.example\n0.0.0.0 telemetry.example\n".to_string();
+
+        let mut chrome_local = BrowserProfile::new("Local Dev (Chrome)");
+        chrome_local.browser = BrowserKind::Chrome;
+        chrome_local.mode = ProfileMode::Independent;
+        chrome_local.tile_color = Some(TILE_PALETTE[5]);
+        chrome_local.switches = vec![local_dev.id.clone(), micro.id.clone(), auth_id, gw_id];
+
+        let mut edge_staging = BrowserProfile::new("Staging QA (Edge)");
+        edge_staging.browser = BrowserKind::Edge;
+        edge_staging.mode = ProfileMode::Independent;
+        edge_staging.tile_color = Some(TILE_PALETTE[1]);
+        edge_staging.switches = vec![staging.id.clone()];
+
+        let mut chrome_incognito = BrowserProfile::new("Clean Incognito (Chrome)");
+        chrome_incognito.browser = BrowserKind::Chrome;
+        chrome_incognito.mode = ProfileMode::Ephemeral;
+        chrome_incognito.tile_color = Some(TILE_PALETTE[3]);
+        chrome_incognito.switches = vec![local_dev.id.clone(), adblock.id.clone()];
+
         Self {
-            items: Vec::new(),
+            items: vec![local_dev, micro, staging, adblock],
             trash: Vec::new(),
-            profiles: Vec::new(),
+            profiles: vec![chrome_local, edge_staging, chrome_incognito],
             trash_profiles: Vec::new(),
             multi_select: true,
+        }
+    }
+
+    fn with_defaults() -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self {
+                items: Vec::new(),
+                trash: Vec::new(),
+                profiles: Vec::new(),
+                trash_profiles: Vec::new(),
+                multi_select: true,
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let store = Self::wasm_demo_defaults();
+            let _ = crate::hosts::apply(&store.enabled_content());
+            store
         }
     }
 
@@ -335,5 +464,31 @@ mod tests {
         assert!(store.multi_select);
         assert!(!store.has_trash());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn wasm_demo_defaults_seeds_hosts_and_browser_profiles() {
+        use crate::browser::{BrowserKind, ProfileMode};
+
+        let store = Store::wasm_demo_defaults();
+        assert_eq!(store.items.len(), 4);
+        assert_eq!(store.profiles.len(), 3);
+
+        assert_eq!(store.profiles[0].browser, BrowserKind::Chrome);
+        assert_eq!(store.profiles[0].mode, ProfileMode::Independent);
+        assert_eq!(store.profiles[1].browser, BrowserKind::Edge);
+        assert_eq!(store.profiles[1].mode, ProfileMode::Independent);
+        assert_eq!(store.profiles[2].browser, BrowserKind::Chrome);
+        assert_eq!(store.profiles[2].mode, ProfileMode::Ephemeral);
+
+        for profile in &store.profiles {
+            assert!(!profile.switches.is_empty());
+            let text = store.switched_content(&profile.switches);
+            assert!(
+                count_rules(&text) > 0,
+                "demo profile {} should resolve to at least one host rule",
+                profile.name
+            );
+        }
     }
 }

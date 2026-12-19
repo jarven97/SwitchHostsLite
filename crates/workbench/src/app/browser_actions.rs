@@ -11,7 +11,19 @@ use super::ui_helpers::display_title;
 use super::{ProfileMetrics, RUNNING_POLL, Selection, SwitchHostsApp};
 use crate::browser::{self, BrowserProfile};
 use crate::i18n::error_text;
-use crate::{store, tile, tray};
+#[cfg(any(target_os = "macos", windows))]
+use crate::tray;
+use crate::{store, tile};
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn tray_is_hidden(_cx: &App) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn tray_is_hidden(cx: &App) -> bool {
+    tray::is_hidden(cx)
+}
 
 /// Probe which profiles have a browser open. Runs off the render path.
 fn probe_running(profiles: Vec<BrowserProfile>) -> HashSet<String> {
@@ -137,7 +149,7 @@ impl SwitchHostsApp {
     /// Keep probing while the visible, active browser view is open, so quitting
     /// a browser outside the app shows up without switching windows first.
     pub(super) fn start_running_poll(&mut self, cx: &mut Context<Self>) {
-        if !self.in_browser_view() || !self.window_active || tray::is_hidden(cx) {
+        if !self.in_browser_view() || !self.window_active || tray_is_hidden(cx) {
             return;
         }
         self.refresh_running(cx);
@@ -147,7 +159,7 @@ impl SwitchHostsApp {
             loop {
                 cx.background_executor().timer(RUNNING_POLL).await;
                 let Ok((active, profiles)) = cx.update(|cx| {
-                    let hidden = tray::is_hidden(cx);
+                    let hidden = tray_is_hidden(cx);
                     this.update(cx, |this, _| {
                         let active = this.in_browser_view()
                             && this.window_active
@@ -178,7 +190,7 @@ impl SwitchHostsApp {
                     let active = this.in_browser_view()
                         && this.window_active
                         && this.running_generation == generation
-                        && !tray::is_hidden(cx);
+                        && !tray_is_hidden(cx);
                     if active && this.profile_procs != procs {
                         this.profile_procs = procs;
                         cx.notify();

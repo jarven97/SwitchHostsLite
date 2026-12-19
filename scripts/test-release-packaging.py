@@ -165,7 +165,8 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue((self.directory / "stage/SwitchHostsLite/LICENSE.txt").is_file())
         cargo_text = (ROOT / "Cargo.toml").read_text()
         if tomllib is not None:
-            package_version = tomllib.loads(cargo_text)["package"]["version"]
+            manifest = tomllib.loads(cargo_text)
+            package_version = manifest.get("package", manifest.get("workspace", {}).get("package", {}))["version"]
         else:
             match = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
             self.assertIsNotNone(match)

@@ -10,7 +10,7 @@ use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
 #[cfg(debug_assertions)]
-const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 /// The system monospace file. Loaded by bytes because Core Text's own
 /// enumeration of this face is unusable to gpui on macOS 13: a zero trait
