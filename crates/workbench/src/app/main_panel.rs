@@ -70,6 +70,9 @@ impl SwitchHostsApp {
         // Host shells can pass `titlebar_height` / `titlebar_leading_inset` via `HostOptions`.
         TitleBar::new()
             .h(self.host_options.titlebar_height.unwrap_or(TOP_BAR_HEIGHT))
+            .when_some(self.host_options.window_corner_radius, |this, radius| {
+                this.rounded_t(radius)
+            })
             .when(cfg!(windows), |this| this.pl(px(8.)))
             .when_some(self.host_options.resolved_titlebar_leading_inset(), |this, inset| {
                 this.pl(inset)
