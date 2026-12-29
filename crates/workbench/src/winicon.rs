@@ -157,6 +157,10 @@ pub(crate) fn ico(data: &[u8], width: u8, height: u8, bpp: u16) -> Vec<u8> {
 
 /// Read the largest image of the executable's first icon group.
 fn icon_resource(exe: &Path) -> Option<Vec<u8>> {
+    let raw = exe.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return None;
+    }
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: the wide path is NUL-terminated and outlives the call; loading as
     // a data file maps the module's resources without running any of its code.

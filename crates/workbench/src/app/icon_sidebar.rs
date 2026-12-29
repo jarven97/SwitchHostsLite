@@ -9,7 +9,6 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
@@ -47,9 +46,6 @@ impl SwitchHostsApp {
             .py_2()
             .gap_1()
             .bg(sidebar)
-            .when_some(self.host_options.window_corner_radius, |this, radius| {
-                this.rounded_bl(radius)
-            })
             .border_r_1()
             .border_color(border)
             .child(

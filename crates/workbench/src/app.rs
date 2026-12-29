@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -13,12 +14,12 @@ use gpui_kit::component::{
     notification::Notification,
     v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::backend::{WorkbenchBackend, WorkbenchService};
 use crate::browser::{self, BrowserProfile};
 use crate::settings::{Settings, ThemePref};
-use crate::store::{History, Item, ItemKind, Store, TrashItem};
+use crate::store::{History, Item, ItemKind, Store, StoreWriteGate, TrashItem};
 #[cfg(any(target_os = "macos", windows))]
 use crate::tray;
 use crate::{editor_ops, highlight, hosts, panels, store};
@@ -74,8 +75,9 @@ const REMOTE_POLL: Duration = Duration::from_secs(60);
 pub const TOP_BAR_HEIGHT: Pixels = px(44.);
 
 /// Load the preferences and apply their language and theme.
-pub fn init(cx: &mut App) {
-    cx.set_global(Settings::load());
+pub fn init(backend: Arc<dyn WorkbenchBackend>, cx: &mut App) {
+    cx.set_global(WorkbenchService::new(Arc::clone(&backend)));
+    cx.set_global(Settings::load(&*backend));
     #[cfg(any(target_os = "macos", windows))]
     if Settings::global(cx).launch_at_login {
         crate::autostart::repair();
@@ -191,6 +193,7 @@ pub struct SwitchHostsApp {
     /// The item being dragged in the list; stale once no drag is active.
     drag: Option<list_panel::DragState>,
     applying: bool,
+    apply_queued: bool,
     /// Whether the system hosts reflects the enabled items; `None` once
     /// either changed. Rendering reads it on every frame.
     applied: Cell<Option<bool>>,
@@ -208,6 +211,8 @@ pub struct SwitchHostsApp {
     save_pending: bool,
     /// Monotonic counter so background saves never overwrite newer snapshots.
     save_seq: u64,
+    /// Per-instance write gate coordinating background saves and quit flushes.
+    save_gate: StoreWriteGate,
     /// Bumped on every deferred save so only the last timer writes.
     save_generation: u64,
     /// Profiles waiting for a debounced icon recomposite after color drags.
@@ -220,6 +225,7 @@ pub struct SwitchHostsApp {
     /// nothing changed meanwhile.
     revision: u64,
     focus_handle: FocusHandle,
+    backend: Arc<dyn WorkbenchBackend>,
     host_options: HostOptions,
     /// Replaced whenever the Preferences dialog opens so selects never leak.
     preferences_subs: Vec<Subscription>,
@@ -228,17 +234,23 @@ pub struct SwitchHostsApp {
 
 impl SwitchHostsApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_options(HostOptions::default(), window, cx)
+        Self::new_with_backend(
+            WorkbenchService::from_app(cx),
+            HostOptions::default(),
+            window,
+            cx,
+        )
     }
 
-    pub fn new_with_options(
+    pub fn new_with_backend(
+        backend: Arc<dyn WorkbenchBackend>,
         host_options: HostOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store = Store::load();
-        let system_stamp = hosts::system_stamp();
-        let system_hosts = hosts::read_system();
+        let store = Store::load(&*backend);
+        let system_stamp = hosts::system_stamp(&*backend);
+        let system_hosts = hosts::read_system(&*backend);
 
         let editor = Self::new_editor(system_hosts.clone(), window, cx);
 
@@ -247,6 +259,7 @@ impl SwitchHostsApp {
             host_options.apply_theme(window.appearance(), cx);
         }
 
+        #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
         let mut subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _editor, event, window, cx| {
                 if let InputEvent::Change = event
@@ -302,6 +315,7 @@ impl SwitchHostsApp {
 
         let mut app = Self {
             store,
+            backend,
             history: None,
             selected: Selection::System,
             last_list_selection: Selection::System,
@@ -330,6 +344,7 @@ impl SwitchHostsApp {
             edit_draft: None,
             drag: None,
             applying: false,
+            apply_queued: false,
             applied: Cell::new(None),
             rules: Cell::new(None),
             profile_metrics: RefCell::new(HashMap::new()),
@@ -338,6 +353,7 @@ impl SwitchHostsApp {
             editor_dirty: false,
             save_pending: false,
             save_seq: 0,
+            save_gate: StoreWriteGate::default(),
             save_generation: 0,
             dirty_tiles: HashSet::new(),
             tile_refresh_generation: 0,
@@ -544,9 +560,11 @@ impl SwitchHostsApp {
         self.save_seq += 1;
         let seq = self.save_seq;
         let snapshot = self.store.clone();
+        let backend = Arc::clone(&self.backend);
+        let gate = self.save_gate.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) = snapshot.save_if_latest(seq) {
+                if let Err(err) = gate.save_if_latest(&snapshot, &*backend, seq) {
                     eprintln!("save failed: {err:#}");
                 }
             })
@@ -598,23 +616,23 @@ impl SwitchHostsApp {
         if self.save_pending {
             self.save_pending = false;
             self.save_seq += 1;
-            if let Err(err) = self.store.save_sync(self.save_seq) {
+            if let Err(err) = self.save_gate.save_sync(&self.store, &*self.backend, self.save_seq) {
                 eprintln!("save failed: {err:#}");
             }
         } else {
-            Store::wait_pending_saves();
+            self.save_gate.wait_pending();
         }
     }
 
     /// Re-read the system hosts when `force` is set or its modification
     /// stamp changed. Returns whether its content changed.
     fn reload_system_hosts(&mut self, force: bool) -> bool {
-        let stamp = hosts::system_stamp();
+        let stamp = hosts::system_stamp(&*self.backend);
         if !force && stamp.is_some() && stamp == self.system_stamp {
             return false;
         }
         self.system_stamp = stamp;
-        let text = hosts::read_system();
+        let text = hosts::read_system(&*self.backend);
         if text == self.system_hosts {
             return false;
         }
@@ -913,9 +931,6 @@ impl Render for SwitchHostsApp {
                 this.run_editor_op(editor_ops::delete_line, window, cx)
             }))
             .size_full()
-            .when_some(self.host_options.window_corner_radius, |this, radius| {
-                this.rounded(radius).overflow_hidden()
-            })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_mouse_move(cx.listener(Self::resize_panels))

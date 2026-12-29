@@ -7,9 +7,15 @@ mod macos;
 mod windows;
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write as _},
-    path::{Path, PathBuf},
+    fs,
+    io,
+    path::Path,
+};
+#[cfg(any(target_os = "macos", windows, test))]
+use std::{
+    fs::OpenOptions,
+    io::Write as _,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -77,7 +83,7 @@ fn join_windows(dir: &str, rest: &str) -> String {
 }
 
 /// Text as handled inside the app: LF line ends and no byte order mark.
-pub(crate) fn normalize(text: &str) -> String {
+pub fn normalize(text: &str) -> String {
     text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n")
 }
 
@@ -95,91 +101,52 @@ fn to_native(text: &str) -> String {
     with_line_endings(text, cfg!(windows))
 }
 
-#[cfg(target_family = "wasm")]
-const VIRTUAL_HOSTS_KEY: &str = "shl_virtual_hosts_v1";
-
-#[cfg(target_family = "wasm")]
-const DEFAULT_VIRTUAL_HOSTS: &str = "##\n# Host Database (Virtual Web OS /etc/hosts)\n##\n127.0.0.1 localhost\n255.255.255.255 broadcasthost\n::1 localhost\n";
-
-#[cfg(target_family = "wasm")]
-std::thread_local! {
-    static VIRTUAL_HOSTS: std::cell::RefCell<String> = std::cell::RefCell::new(load_virtual_hosts());
-    static VIRTUAL_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-}
-
-#[cfg(target_family = "wasm")]
-fn load_virtual_hosts() -> String {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-        && let Ok(Some(saved)) = storage.get_item(VIRTUAL_HOSTS_KEY)
-        && !saved.trim().is_empty()
-    {
-        return normalize(&saved);
-    }
-    DEFAULT_VIRTUAL_HOSTS.to_string()
-}
-
-#[cfg(target_family = "wasm")]
-pub fn reset_virtual_hosts() {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.remove_item(VIRTUAL_HOSTS_KEY);
-    }
-    VIRTUAL_HOSTS.with(|h| *h.borrow_mut() = DEFAULT_VIRTUAL_HOSTS.to_string());
-    VIRTUAL_REV.with(|r| r.set(r.get().wrapping_add(1)));
-}
-
-/// Modification time and length of a file, to notice changes without reading it.
-#[cfg(not(target_family = "wasm"))]
-pub type Stamp = (std::time::SystemTime, u64);
-
-/// Monotonic revision counter for the virtual hosts buffer on WebAssembly.
-#[cfg(target_family = "wasm")]
-pub type Stamp = u64;
+/// Modification stamp of the active hosts source.
+pub type Stamp = crate::backend::HostsStamp;
 
 /// The current stamp of the system hosts, `None` when it cannot be read.
-pub fn system_stamp() -> Option<Stamp> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let meta = fs::metadata(hosts_path().ok()?).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        Some(VIRTUAL_REV.with(|r| r.get()))
-    }
+pub fn system_stamp(backend: &dyn crate::backend::WorkbenchBackend) -> Option<Stamp> {
+    backend.hosts_stamp()
+}
+
+/// The current stamp of the real OS hosts file, `None` when it cannot be read.
+pub(crate) fn desktop_stamp() -> Option<Stamp> {
+    let meta = fs::metadata(hosts_path().ok()?).ok()?;
+    Some(crate::backend::HostsStamp::File {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
 }
 
 /// The system hosts for display. Unreadable or non UTF-8 parts are replaced.
-pub fn read_system() -> String {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        hosts_path()
-            .ok()
-            .and_then(|path| fs::read(path).ok())
-            .map(|bytes| normalize(&String::from_utf8_lossy(&bytes)))
-            .unwrap_or_default()
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        VIRTUAL_HOSTS.with(|h| h.borrow().clone())
-    }
+pub fn read_system(backend: &dyn crate::backend::WorkbenchBackend) -> String {
+    backend.read_system_hosts()
+}
+
+/// The real OS hosts file for display. Unreadable or non UTF-8 parts are replaced.
+pub(crate) fn desktop_read_system() -> String {
+    hosts_path()
+        .ok()
+        .and_then(|path| fs::read(path).ok())
+        .map(|bytes| normalize(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default()
 }
 
 /// The system hosts as the base of a rewrite. Fails rather than returning
 /// something that would drop the user's own entries.
-fn read_current() -> Result<String> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        match fs::read(hosts_path()?) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(|text| normalize(&text))
-                .map_err(|_| LocalizedError::new("err_hosts_not_utf8").into()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            Err(err) => Err(err).localize("err_read_hosts"),
-        }
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        Ok(read_system())
+fn read_current(backend: &dyn crate::backend::WorkbenchBackend) -> Result<String> {
+    backend.read_current_hosts()
+}
+
+/// The real OS hosts file as the base of a rewrite. Fails rather than returning
+/// something that would drop the user's own entries.
+pub(crate) fn desktop_read_current() -> Result<String> {
+    match fs::read(hosts_path()?) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(|text| normalize(&text))
+            .map_err(|_| LocalizedError::new("err_hosts_not_utf8").into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).localize("err_read_hosts"),
     }
 }
 
@@ -217,44 +184,37 @@ pub fn build(system: &str, enabled: &str) -> String {
 
 /// Apply the enabled items to the system hosts file and return the content
 /// before and after the write.
-pub fn apply(enabled: &str) -> Result<(String, String)> {
-    let current = read_current()?;
+pub fn apply(backend: &dyn crate::backend::WorkbenchBackend, enabled: &str) -> Result<(String, String)> {
+    let current = read_current(backend)?;
     let next = build(&current, enabled);
     if next != current {
-        write_raw(&next)?;
+        write_raw(backend, &next)?;
     }
     Ok((current, next))
 }
 
 /// Overwrite the system hosts file, asking for administrator privileges when
 /// a direct write is not permitted.
-pub fn write_raw(content: &str) -> Result<()> {
-    #[cfg(target_family = "wasm")]
-    {
-        let normalized = normalize(content);
-        VIRTUAL_HOSTS.with(|h| *h.borrow_mut() = normalized.clone());
-        VIRTUAL_REV.with(|r| r.set(r.get().wrapping_add(1)));
-        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            let _ = storage.set_item(VIRTUAL_HOSTS_KEY, &normalized);
-        }
-        Ok(())
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let content = to_native(content);
-        match fs::write(hosts_path()?, &content) {
-            Ok(()) => {
-                #[cfg(windows)]
-                windows::flush_dns();
-                Ok(())
-            }
-            #[cfg(target_os = "macos")]
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => macos::write_elevated(&content),
+pub fn write_raw(backend: &dyn crate::backend::WorkbenchBackend, content: &str) -> Result<()> {
+    backend.write_hosts_raw(content)
+}
+
+/// Overwrite the real OS hosts file, asking for administrator privileges when
+/// a direct write is not permitted.
+pub(crate) fn desktop_write_raw(content: &str) -> Result<()> {
+    let content = to_native(content);
+    match fs::write(hosts_path()?, &content) {
+        Ok(()) => {
             #[cfg(windows)]
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => windows::write_elevated(&content),
-            Err(err) if is_locked(&err) => Err(err).localize("err_hosts_locked"),
-            Err(err) => Err(err).localize("err_write_hosts"),
+            windows::flush_dns();
+            Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => macos::write_elevated(&content),
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => windows::write_elevated(&content),
+        Err(err) if is_locked(&err) => Err(err).localize("err_hosts_locked"),
+        Err(err) => Err(err).localize("err_write_hosts"),
     }
 }
 

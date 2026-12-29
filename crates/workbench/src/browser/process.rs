@@ -74,6 +74,21 @@ pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn command_has_exact_arg(command: &str, arg: &str) -> bool {
+    let mut rest = command;
+    while let Some(pos) = rest.find(arg) {
+        let before_ok = pos == 0 || rest[..pos].ends_with(char::is_whitespace);
+        let after = &rest[pos + arg.len()..];
+        let after_ok = after.is_empty() || after.starts_with(char::is_whitespace);
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[pos + arg.len()..];
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn matching_profiles(
     lines: &[String],
     profiles: &[BrowserProfile],
@@ -83,7 +98,7 @@ fn matching_profiles(
     profiles
         .iter()
         .filter(|profile| match user_data_arg(profile, data_dir, tmp) {
-            Some(arg) => lines.iter().any(|line| line.contains(&arg)),
+            Some(arg) => lines.iter().any(|line| command_has_exact_arg(line, &arg)),
             // A `Default` profile has no directory of its own: it is the
             // everyday instance, the one started without the flag. Instances
             // this app starts for other profiles always pass one, so they can
@@ -213,7 +228,7 @@ pub fn stop(
 /// back to every match if the main process is not listed.
 #[cfg(any(target_os = "macos", test))]
 fn main_process_pids(ps_output: &str, arg: &str) -> Vec<u32> {
-    main_pids(ps_output, |command| command.contains(arg))
+    main_pids(ps_output, |command| command_has_exact_arg(command, arg))
 }
 
 /// The everyday browser's processes, matched by name instead of a directory.

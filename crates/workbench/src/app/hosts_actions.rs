@@ -95,21 +95,24 @@ impl SwitchHostsApp {
         cx: &mut Context<Self>,
     ) {
         if self.applying {
+            self.apply_queued = true;
             return;
         }
         self.applying = true;
+        self.apply_queued = false;
         self.flush_save_async(cx);
         cx.notify();
 
         let content = prepared_content.unwrap_or_else(|| self.store.enabled_content());
         let revision = self.revision;
+        let backend = std::sync::Arc::clone(&self.backend);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (previous, written) = hosts::apply(&content)?;
+                    let (previous, written) = hosts::apply(&*backend, &content)?;
                     if previous != written
-                        && let Err(err) = History::record_on_disk(&previous, &written)
+                        && let Err(err) = History::record_on_disk(&*backend, &previous, &written)
                     {
                         eprintln!("save history failed: {err:#}");
                     }
@@ -138,6 +141,9 @@ impl SwitchHostsApp {
                     }
                 }
                 this.after_write(window, cx);
+                if std::mem::take(&mut this.apply_queued) && !this.is_applied() {
+                    this.apply(None, None, true, window, cx);
+                }
             })
             .ok();
         })
@@ -234,11 +240,7 @@ impl SwitchHostsApp {
                                 if let Some(item) = this.store.find_mut(&id) {
                                     item.last_refresh = Some(now);
                                 }
-                                if manual {
-                                    this.persist_later(cx);
-                                } else {
-                                    this.save_pending = true;
-                                }
+                                this.persist_later(cx);
                             }
                             None => {}
                         }
@@ -253,11 +255,10 @@ impl SwitchHostsApp {
                         if let Some(item) = this.store.find_mut(&id) {
                             item.last_refresh = Some(now);
                         }
+                        this.persist_later(cx);
                         if manual {
-                            this.persist_later(cx);
                             Self::notify_error(window, error_text(&err), cx);
                         } else {
-                            this.save_pending = true;
                             eprintln!("remote refresh failed: {err:#}");
                         }
                     }

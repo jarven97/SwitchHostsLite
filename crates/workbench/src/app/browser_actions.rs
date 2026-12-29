@@ -13,7 +13,7 @@ use crate::browser::{self, BrowserProfile};
 use crate::i18n::error_text;
 #[cfg(any(target_os = "macos", windows))]
 use crate::tray;
-use crate::{store, tile};
+use crate::tile;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn tray_is_hidden(_cx: &App) -> bool {
@@ -26,8 +26,8 @@ fn tray_is_hidden(cx: &App) -> bool {
 }
 
 /// Probe which profiles have a browser open. Runs off the render path.
-fn probe_running(profiles: Vec<BrowserProfile>) -> HashSet<String> {
-    browser::running_profiles(&profiles, &store::data_dir(), &std::env::temp_dir())
+fn probe_running(profiles: Vec<BrowserProfile>, data_dir: std::path::PathBuf) -> HashSet<String> {
+    browser::running_profiles(&profiles, &data_dir, &std::env::temp_dir())
 }
 
 /// Wait for a spawned browser (plus any Windows relaunch) on a dedicated OS
@@ -36,6 +36,7 @@ fn probe_running(profiles: Vec<BrowserProfile>) -> HashSet<String> {
 fn wait_for_browser_exit(
     profile: BrowserProfile,
     mut child: std::process::Child,
+    data_dir: std::path::PathBuf,
     udd: Option<std::path::PathBuf>,
     cleanup: Option<std::path::PathBuf>,
     pipe: Option<crate::dock::Pipe>,
@@ -74,7 +75,7 @@ fn wait_for_browser_exit(
     // inside it can be adopted. Only an independent profile keeps a directory
     // to read; an ephemeral one is removed below.
     let identity = if profile.mode == browser::ProfileMode::Independent {
-        browser::user_data_dir(&profile, &store::data_dir(), &std::env::temp_dir())
+        browser::user_data_dir(&profile, &data_dir, &std::env::temp_dir())
             .map(|dir| browser::read_identity(&dir))
             .unwrap_or((None, None))
     } else {
@@ -94,7 +95,13 @@ impl SwitchHostsApp {
         }
         let maps = browser::mappings(&self.store.switched_content(&profile.switches));
         let mark = browser::mark_color(profile);
-        let cmd = browser::build_cmd(profile, &maps, &store::data_dir(), &std::env::temp_dir(), mark);
+        let cmd = browser::build_cmd(
+            profile,
+            &maps,
+            &self.backend.data_dir(),
+            &std::env::temp_dir(),
+            mark,
+        );
         let metrics = ProfileMetrics {
             mappings: maps.len(),
             block: browser::block_reason(profile, cmd.len()),
@@ -113,7 +120,9 @@ impl SwitchHostsApp {
     /// ones are detected by their own `--user-data-dir`, so instances started
     /// outside this app or in an earlier session still count.
     pub(super) fn profile_running(&self, profile: &BrowserProfile) -> bool {
-        self.launched.contains_key(&profile.id) || self.profile_procs.contains(&profile.id)
+        self.launched.contains_key(&profile.id)
+            || self.launching.contains(&profile.id)
+            || self.profile_procs.contains(&profile.id)
     }
 
     pub(super) fn profile_stoppable(&self, profile: &BrowserProfile) -> bool {
@@ -130,10 +139,11 @@ impl SwitchHostsApp {
             return;
         }
         let profiles = self.store.profiles.clone();
+        let data_dir = self.backend.data_dir();
         cx.spawn(async move |this, cx| {
             let procs = cx
                 .background_executor()
-                .spawn(async move { probe_running(profiles) })
+                .spawn(async move { probe_running(profiles, data_dir) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.profile_procs != procs {
@@ -158,7 +168,7 @@ impl SwitchHostsApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(RUNNING_POLL).await;
-                let Ok((active, profiles)) = cx.update(|cx| {
+                let Ok((active, profiles, data_dir)) = cx.update(|cx| {
                     let hidden = tray_is_hidden(cx);
                     this.update(cx, |this, _| {
                         let active = this.in_browser_view()
@@ -171,7 +181,8 @@ impl SwitchHostsApp {
                         } else {
                             Vec::new()
                         };
-                        (active, profiles)
+                        let data_dir = this.backend.data_dir().to_path_buf();
+                        (active, profiles, data_dir)
                     })
                 }) else {
                     break;
@@ -184,7 +195,7 @@ impl SwitchHostsApp {
                 }
                 let procs = cx
                     .background_executor()
-                    .spawn(async move { probe_running(profiles) })
+                    .spawn(async move { probe_running(profiles, data_dir) })
                     .await;
                 let Ok(still_active) = this.update(cx, |this, cx| {
                     let active = this.in_browser_view()
@@ -218,6 +229,7 @@ impl SwitchHostsApp {
         self.persist(cx);
     }
 
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     pub(super) fn mutate_profile_by_id(
         &mut self,
         id: &str,
@@ -322,13 +334,15 @@ impl SwitchHostsApp {
         if has_mark {
             self.tile_paths.borrow_mut().insert(id.clone(), tile.clone());
         }
+        let launch_data_dir = self.backend.data_dir();
+        let wait_data_dir = launch_data_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
             let launch_id = id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     // Re-probe: the cached state may predate a quit or start.
-                    let data_dir = store::data_dir();
+                    let data_dir = launch_data_dir;
                     let tmp = std::env::temp_dir();
                     let busy = match profile.mode {
                         browser::ProfileMode::Default => browser::default_running(profile.browser),
@@ -414,7 +428,14 @@ impl SwitchHostsApp {
                 if let Err(err) = std::thread::Builder::new()
                     .name("browser-wait".into())
                     .spawn(move || {
-                        let _ = tx.send(wait_for_browser_exit(profile, child, udd, cleanup, pipe));
+                        let _ = tx.send(wait_for_browser_exit(
+                            profile,
+                            child,
+                            wait_data_dir,
+                            udd,
+                            cleanup,
+                            pipe,
+                        ));
                     })
                 {
                     eprintln!("browser wait thread failed: {err}");
@@ -458,13 +479,14 @@ impl SwitchHostsApp {
         }
         self.stopping.insert(id.clone());
         cx.notify();
+        let stop_data_dir = self.backend.data_dir();
         cx.spawn_in(window, async move |this, cx| {
             let name = profile.browser.name();
             let stop_id = id.clone();
             let stopped = cx
                 .background_executor()
                 .spawn(async move {
-                    browser::stop(&profile, &store::data_dir(), &std::env::temp_dir(), pid)
+                    browser::stop(&profile, &stop_data_dir, &std::env::temp_dir(), pid)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

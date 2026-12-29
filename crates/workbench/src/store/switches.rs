@@ -159,13 +159,14 @@ impl Store {
         }
     }
 
-    /// Remote items whose refresh interval has elapsed: `(id, url)` pairs in
-    /// tree order. A failed attempt stamps `last_refresh` too, so retries
-    /// wait a full interval instead of hammering on every scan.
+    /// Enabled remote items whose refresh interval has elapsed: `(id, url)`
+    /// pairs in tree order. Disabled remote items are skipped so importing a
+    /// switched-off backup never triggers unsolicited background network calls.
     pub fn due_remotes(&self, now: i64) -> Vec<(String, String)> {
         fn walk(items: &[Item], now: i64, out: &mut Vec<(String, String)>) {
             for item in items {
                 if item.kind == ItemKind::Remote
+                    && item.on
                     && item.refresh_interval > 0
                     && crate::remote::valid_url(&item.url)
                     && item.last_refresh.is_none_or(|t| now - t >= item.refresh_interval as i64)
@@ -644,17 +645,19 @@ mod tests {
 
     #[test]
     fn due_remotes_respect_interval_and_last_attempt() {
-        let mut never = remote("never", "https://x/a", 0, false);
+        let mut never = remote("never", "https://x/a", 0, true);
         never.last_refresh = None;
-        let mut fresh = remote("fresh", "https://x/b", 60, false);
+        let mut fresh = remote("fresh", "https://x/b", 60, true);
         fresh.last_refresh = Some(1000);
-        let mut due = remote("due", "https://x/c", 60, false);
+        let mut due = remote("due", "https://x/c", 60, true);
         due.last_refresh = Some(940);
-        let mut first = remote("first", "https://x/d", 300, false);
+        let mut first = remote("first", "https://x/d", 300, true);
         first.last_refresh = None;
-        let bad = remote("bad", "not a url", 60, false);
+        let mut disabled = remote("disabled", "https://x/off", 60, false);
+        disabled.last_refresh = None;
+        let bad = remote("bad", "not a url", 60, true);
         let store = make_store(
-            vec![folder("f", FolderMode::Multi, false, vec![never, fresh, due, first, bad])],
+            vec![folder("f", FolderMode::Multi, false, vec![never, fresh, due, first, disabled, bad])],
             true,
         );
         let due_ids: Vec<String> = store.due_remotes(1000).into_iter().map(|(id, _)| id).collect();

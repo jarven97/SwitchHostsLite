@@ -56,12 +56,35 @@ pub(super) fn platform_key() -> String {
 pub(super) fn parse_version(version: &str) -> Option<([u64; 3], Option<&str>)> {
     let version = version.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
-    let version = version.split('+').next()?;
+    let (version, build) = match version.split_once('+') {
+        Some((v, b)) => (v, Some(b)),
+        None => (version, None),
+    };
+    if build.is_some_and(|b| {
+        b.split('.').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    }) {
+        return None;
+    }
     let (core, pre) = match version.split_once('-') {
         Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
         Some(_) => return None,
         None => (version, None),
     };
+    if pre.is_some_and(|pre| {
+        pre.split('.').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    }) {
+        return None;
+    }
     let mut numbers = core.split('.').map(|n| n.parse::<u64>().ok());
     let parsed = [numbers.next()??, numbers.next()??, numbers.next()??];
     numbers.next().is_none().then_some((parsed, pre))
@@ -115,12 +138,18 @@ pub(super) fn parse_manifest(text: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// The usable archive for `key`: an http(s) URL and a well-formed checksum.
+/// The usable archive for `key`: an HTTPS URL and a well-formed checksum.
 pub(super) fn select_asset(manifest: &Manifest, key: &str) -> Option<Asset> {
     let asset = manifest.assets.get(key)?;
     let checksum_ok = asset.sha256.len() == 64 && asset.sha256.chars().all(|c| c.is_ascii_hexdigit());
-    let url_ok = asset.url.starts_with("https://") || asset.url.starts_with("http://");
+    let url_ok = asset.url.starts_with("https://")
+        && !asset.url.chars().any(|c| c.is_whitespace() || c.is_control());
     (checksum_ok && url_ok && asset.size > 0).then(|| asset.clone())
+}
+
+pub(super) fn is_trusted_release_page_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// macOS installs by hand from a disk image; manifests older than that flow
@@ -154,12 +183,13 @@ pub(super) fn newest_release(entries: &[ReleaseEntry]) -> Option<Source> {
     })
 }
 
-/// Release tags linked by the Atom feed, in feed order.
-pub(super) fn atom_tags(feed: &str) -> Vec<String> {
+/// Release tags linked by the Atom feed for `repo`, in feed order.
+pub(super) fn atom_tags(feed: &str, repo: &str) -> Vec<String> {
+    let needle = format!("/{repo}/releases/tag/");
     let mut tags = Vec::new();
     let mut rest = feed;
-    while let Some(at) = rest.find("/releases/tag/") {
-        rest = &rest[at + "/releases/tag/".len()..];
+    while let Some(at) = rest.find(&needle) {
+        rest = &rest[at + needle.len()..];
         let end = rest.find('"').unwrap_or(rest.len());
         let tag = &rest[..end];
         if parse_version(tag).is_some() && !tags.iter().any(|t| t == tag) {
@@ -228,7 +258,10 @@ pub(super) fn due(last_check: Option<i64>, now: i64) -> bool {
 pub(super) fn url_file_name(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or_default();
     let name = path.rsplit('/').next().unwrap_or_default();
-    let safe = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let safe = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     if safe { name.to_string() } else { "update-package".to_string() }
 }
 
@@ -391,8 +424,8 @@ mod tests {
 
     #[test]
     fn reads_the_web_fallback_source() {
-        let feed = r#"<feed><entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.0.3-beta.5"/></entry><entry><link href="https://github.com/o/r/releases/tag/v0.0.2"/></entry><entry><link href="https://github.com/o/r/releases/tag/notes"/></entry></feed>"#;
-        let tags = atom_tags(feed);
+        let feed = r#"<feed><entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.0.3-beta.5"/></entry><entry><link href="https://github.com/o/r/releases/tag/v0.0.2"/></entry><entry><link href="https://github.com/other/repo/releases/tag/v99.0.0"/></entry><entry><link href="https://github.com/o/r/releases/tag/notes"/></entry></feed>"#;
+        let tags = atom_tags(feed, "o/r");
         assert_eq!(tags, vec!["v0.0.3-beta.5".to_string(), "v0.0.2".to_string()]);
         assert_eq!(newest_tag(&tags).unwrap().as_str(), "v0.0.3-beta.5");
         assert_eq!(newest_tag(&[]), None);
@@ -418,5 +451,11 @@ mod tests {
         assert!(due(Some(200), 100));
         assert_eq!(url_file_name("https://x/y/App-1.0-macos.zip?a=b"), "App-1.0-macos.zip");
         assert_eq!(url_file_name("https://x/y/../"), "update-package");
+        assert_eq!(url_file_name("https://x/y/.."), "update-package");
+        assert_eq!(url_file_name("https://x/y/."), "update-package");
+        assert_eq!(parse_version("1.2.3-../../evil"), None);
+        assert!(is_trusted_release_page_url("https://github.com/jarven97/SwitchHostsLite/releases/tag/v1.0.0"));
+        assert!(!is_trusted_release_page_url("javascript:alert(1)"));
+        assert!(!is_trusted_release_page_url("file:///etc/passwd"));
     }
 }

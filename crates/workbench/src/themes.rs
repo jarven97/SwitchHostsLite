@@ -11,7 +11,7 @@ use std::{
 use gpui_kit::component::{ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, SharedString};
 
-use crate::store::data_dir;
+use crate::backend::WorkbenchBackend;
 
 const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -46,14 +46,14 @@ const BUNDLED: &[(&str, &str)] = bundled![
 ];
 
 /// Where users drop their own theme files.
-pub fn user_dir() -> PathBuf {
-    data_dir().join("themes")
+pub fn user_dir(backend: &dyn WorkbenchBackend) -> PathBuf {
+    backend.data_dir().join("themes")
 }
 
 /// Register the user's and the bundled themes. A file that does not parse is
 /// skipped.
-pub fn load(cx: &mut App) {
-    let user = user_theme_files(&user_dir());
+pub fn load(backend: &dyn WorkbenchBackend, cx: &mut App) {
+    let user = backend.list_user_theme_files(&user_dir(backend));
     let registry = ThemeRegistry::global_mut(cx);
     // The registry keeps the first theme of a name, so user themes go first
     // and can replace a bundled one.
@@ -69,15 +69,8 @@ pub fn load(cx: &mut App) {
     }
 }
 
-/// The `*.json` files in `dir` with their content, in file name order.
-#[cfg(target_family = "wasm")]
-fn user_theme_files(_dir: &Path) -> Vec<(PathBuf, String)> {
-    Vec::new()
-}
-
-/// The `*.json` files in `dir` with their content, in file name order.
-#[cfg(not(target_family = "wasm"))]
-fn user_theme_files(dir: &Path) -> Vec<(PathBuf, String)> {
+/// Read `*.json` theme files directly from the local filesystem directory.
+pub(crate) fn read_theme_dir(dir: &Path) -> Vec<(PathBuf, String)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -188,7 +181,7 @@ mod tests {
     fn reads_only_json_files_and_tolerates_a_missing_dir() {
         let dir = std::env::temp_dir().join(format!("shl-themes-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        assert!(user_theme_files(&dir).is_empty());
+        assert!(read_theme_dir(&dir).is_empty());
         fs::create_dir_all(dir.join("nested.json")).unwrap();
         fs::write(dir.join("b.json"), "{}").unwrap();
         fs::write(dir.join("a.JSON"), "x").unwrap();
@@ -198,7 +191,7 @@ mod tests {
         #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(dir.join("b.json"), dir.join("link.json"));
 
-        let files: Vec<_> = user_theme_files(&dir)
+        let files: Vec<_> = read_theme_dir(&dir)
             .into_iter()
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();

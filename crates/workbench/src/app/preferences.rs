@@ -1,7 +1,9 @@
 use std::{rc::Rc, time::Duration};
 
+#[cfg(any(target_os = "macos", windows))]
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Theme, ThemeMode, ThemeRegistry,
+    ActiveTheme as _, IndexPath, Theme, ThemeMode, ThemeRegistry,
     WindowExt as _,
     button::{Toggle, ToggleGroup, ToggleVariants as _},
     checkbox::Checkbox,
@@ -22,6 +24,7 @@ use super::{SwitchHostsApp, TOP_BAR_HEIGHT};
 use crate::autostart;
 #[cfg(any(target_os = "macos", windows))]
 use gpui_kit::component::notification::Notification;
+use crate::backend::WorkbenchService;
 use crate::i18n::Lang;
 #[cfg(any(target_os = "macos", windows))]
 use crate::i18n::error_text;
@@ -32,26 +35,18 @@ type ColorThemeSelect = Entity<SelectState<SearchableVec<SharedString>>>;
 
 const CARET_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+type ThemeChangeCallback = Rc<dyn Fn(WindowAppearance, &mut App)>;
+type LocaleChangeCallback = Rc<dyn Fn(&'static str, &mut App)>;
+
 /// Optional host props and behavior overrides for mounting SwitchHostsLite
 /// inside a custom host shell. Unset fields fall back to native default behavior.
 #[derive(Clone, Default)]
 pub struct HostOptions {
-    pub titlebar_height: Option<Pixels>,
-    pub titlebar_leading_inset: Option<Pixels>,
-    pub titlebar_leading_inset_fn: Option<Rc<dyn Fn() -> Option<Pixels>>>,
-    pub window_corner_radius: Option<Pixels>,
-    pub on_theme_change: Option<Rc<dyn Fn(WindowAppearance, &mut App)>>,
-    pub on_locale_change: Option<Rc<dyn Fn(&'static str, &mut App)>>,
+    pub on_theme_change: Option<ThemeChangeCallback>,
+    pub on_locale_change: Option<LocaleChangeCallback>,
 }
 
 impl HostOptions {
-    pub fn resolved_titlebar_leading_inset(&self) -> Option<Pixels> {
-        if let Some(f) = &self.titlebar_leading_inset_fn {
-            return f();
-        }
-        self.titlebar_leading_inset
-    }
-
     pub fn apply_theme(&self, appearance: WindowAppearance, cx: &mut App) {
         if let Some(on_theme_change) = self.on_theme_change.clone() {
             on_theme_change(appearance, cx);
@@ -76,10 +71,11 @@ impl HostOptions {
         if self.on_locale_change.is_none() {
             return f();
         }
+        let backend = WorkbenchService::from_app(cx);
         let locale = Settings::global(cx)
             .language
             .lang()
-            .unwrap_or_else(Lang::system)
+            .unwrap_or_else(|| Lang::system(&*backend))
             .locale();
         with_scoped_locale(locale, f)
     }
@@ -161,7 +157,12 @@ fn reset_theme_file_fields(theme: &mut Theme, mode: ThemeMode) {
 }
 
 pub fn apply_language(cx: &mut App) {
-    Settings::global(cx).language.lang().unwrap_or_else(Lang::system).apply();
+    let backend = WorkbenchService::from_app(cx);
+    Settings::global(cx)
+        .language
+        .lang()
+        .unwrap_or_else(|| Lang::system(&*backend))
+        .apply();
     cx.refresh_windows();
 }
 
@@ -204,7 +205,11 @@ impl SwitchHostsApp {
 
     pub(super) fn set_language(&self, language: LanguagePref, cx: &mut App) {
         Settings::update(cx, |s| s.language = language);
-        let lang = Settings::global(cx).language.lang().unwrap_or_else(Lang::system);
+        let backend = WorkbenchService::from_app(cx);
+        let lang = Settings::global(cx)
+            .language
+            .lang()
+            .unwrap_or_else(|| Lang::system(&*backend));
         self.host_options.apply_locale(lang.locale(), cx);
     }
 
@@ -325,6 +330,7 @@ impl SwitchHostsApp {
                         Settings::update(cx, |s| s.check_updates = checked);
                     });
 
+                #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
                 let mut general = v_flex().gap_3().child(multi_select).child(check_updates);
                 #[cfg(any(target_os = "macos", windows))]
                 {
@@ -376,26 +382,7 @@ impl SwitchHostsApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostOptions, apply_locale_direct, with_scoped_locale};
-    use gpui_kit::px;
-    use std::rc::Rc;
-
-    #[::core::prelude::v1::test]
-    fn host_options_resolves_dynamic_inset_over_static() {
-        let opts = HostOptions {
-            titlebar_leading_inset: Some(px(76.)),
-            titlebar_leading_inset_fn: Some(Rc::new(|| Some(px(12.)))),
-            ..Default::default()
-        };
-        assert_eq!(opts.resolved_titlebar_leading_inset(), Some(px(12.)));
-
-        let static_only = HostOptions {
-            titlebar_leading_inset: Some(px(76.)),
-            ..Default::default()
-        };
-        assert_eq!(static_only.resolved_titlebar_leading_inset(), Some(px(76.)));
-        assert_eq!(HostOptions::default().resolved_titlebar_leading_inset(), None);
-    }
+    use super::{apply_locale_direct, with_scoped_locale};
 
     #[::core::prelude::v1::test]
     fn scoped_locale_restores_previous_locale() {

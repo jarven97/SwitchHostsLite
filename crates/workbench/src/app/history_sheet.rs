@@ -49,10 +49,11 @@ impl SwitchHostsApp {
             Self::render_history_sheet(&view, sheet, window, cx)
         });
         if is_hosts {
+            let backend = std::sync::Arc::clone(&self.backend);
             cx.spawn_in(window, async move |this, cx| {
                 let history = cx
                     .background_executor()
-                    .spawn(async move { History::load() })
+                    .spawn(async move { History::load(&*backend) })
                     .await;
                 this.update_in(cx, |this, window, cx| {
                     if this.history_editor.is_some() && this.history_scope == HistoryScope::Hosts {
@@ -232,15 +233,17 @@ impl SwitchHostsApp {
         }
         self.applying = true;
         cx.notify();
+        let this_backend = std::sync::Arc::clone(&self.backend);
         cx.spawn_in(window, async move |this, cx| {
             let to_write = content.clone();
+            let backend = std::sync::Arc::clone(&this_backend);
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let previous = hosts::read_system();
-                    hosts::write_raw(&to_write)?;
+                    let previous = hosts::read_system(&*backend);
+                    hosts::write_raw(&*backend, &to_write)?;
                     if previous != to_write
-                        && let Err(err) = History::record_on_disk(&previous, &to_write)
+                        && let Err(err) = History::record_on_disk(&*backend, &previous, &to_write)
                     {
                         eprintln!("save history failed: {err:#}");
                     }
@@ -276,9 +279,10 @@ impl SwitchHostsApp {
                 if let Some(history) = &mut self.history {
                     history.remove(&id);
                     let snapshot = history.clone();
+                    let backend = std::sync::Arc::clone(&self.backend);
                     cx.background_executor()
                         .spawn(async move {
-                            if let Err(err) = snapshot.save() {
+                            if let Err(err) = snapshot.save(&*backend) {
                                 eprintln!("save history failed: {err:#}");
                             }
                         })
@@ -311,9 +315,10 @@ impl SwitchHostsApp {
                                 if let Some(history) = &mut this.history {
                                     history.entries.clear();
                                     let snapshot = history.clone();
+                                    let backend = std::sync::Arc::clone(&this.backend);
                                     cx.background_executor()
                                         .spawn(async move {
-                                            if let Err(err) = snapshot.save() {
+                                            if let Err(err) = snapshot.save(&*backend) {
                                                 eprintln!("save history failed: {err:#}");
                                             }
                                         })

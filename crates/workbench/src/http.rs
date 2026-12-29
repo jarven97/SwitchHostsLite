@@ -64,12 +64,21 @@ fn max_time_secs(timeout: Duration) -> u64 {
 /// Start a GET of `url` that fails on an HTTP error status, after
 /// `timeout` or when the body is longer than `max_len`.
 pub fn get(url: &str, timeout: Duration, max_len: u64) -> io::Result<Body> {
+    get_with_protos(url, timeout, max_len, "=http,https")
+}
+
+/// HTTPS-only GET that refuses plaintext HTTP and HTTPS-to-HTTP redirects.
+pub fn get_https(url: &str, timeout: Duration, max_len: u64) -> io::Result<Body> {
+    get_with_protos(url, timeout, max_len, "=https")
+}
+
+fn get_with_protos(url: &str, timeout: Duration, max_len: u64, protos: &str) -> io::Result<Body> {
     let mut command = curl()?;
     let mut child = command
         // Must come first: ignores the user's .curlrc.
         .arg("--disable")
         .args(["--silent", "--show-error", "--fail", "--location", "--max-redirs", "10"])
-        .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
+        .args(["--proto", protos, "--proto-redir", protos])
         .arg("--connect-timeout")
         .arg(CONNECT_TIMEOUT.as_secs().to_string())
         .arg("--max-time")

@@ -17,8 +17,13 @@ fn main() {
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    let Some(_instance) = singleton::acquire().expect("failed to acquire app instance") else {
-        return;
+    let _instance = match singleton::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("failed to acquire app instance lock: {err:#}");
+            std::process::exit(1);
+        }
     };
 
     let application = gpui_kit::application().with_assets(AppAssets);
@@ -32,9 +37,11 @@ fn main() {
         // Before any text is laid out; see `register_mono_font`.
         #[cfg(target_os = "macos")]
         macos::register_mono_font(cx);
+        let backend: std::sync::Arc<dyn backend::WorkbenchBackend> =
+            std::sync::Arc::new(backend::DesktopBackend);
         gpui_kit::init(cx);
-        themes::load(cx);
-        app::init(cx);
+        themes::load(&*backend, cx);
+        app::init(std::sync::Arc::clone(&backend), cx);
         #[cfg(target_os = "macos")]
         singleton::watch(cx);
         // Started by the login item with "start in tray" on: keep the
@@ -83,7 +90,8 @@ fn main() {
             show: !start_hidden,
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        let backend = std::sync::Arc::clone(&backend);
+        gpui_kit::open_window(options, cx, move |window, cx| {
             #[cfg(any(target_os = "macos", windows))]
             window.on_window_should_close(cx, |window, cx| {
                 tray::hide(window, cx);
@@ -91,7 +99,14 @@ fn main() {
             });
             #[cfg(any(target_os = "macos", windows))]
             tray::init(window, cx);
-            cx.new(|cx| app::SwitchHostsApp::new(window, cx))
+            cx.new(|cx| {
+                app::SwitchHostsApp::new_with_backend(
+                    std::sync::Arc::clone(&backend),
+                    app::HostOptions::default(),
+                    window,
+                    cx,
+                )
+            })
         })
         .detach_and_log_err(cx);
         if !start_hidden {

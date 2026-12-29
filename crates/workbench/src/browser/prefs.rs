@@ -2,6 +2,7 @@
 
 use std::{fs, path::Path};
 
+#[cfg(any(target_os = "macos", windows, test))]
 use super::{BrowserProfile, TILE_PALETTE};
 
 /// Sync the profile identity Chrome shows in its avatar/name button into the

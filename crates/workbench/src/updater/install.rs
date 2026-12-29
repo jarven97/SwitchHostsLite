@@ -55,7 +55,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Put `new` in place of the binary `exe`, which may be running. On Windows
 /// the running exe cannot be overwritten but can be renamed out of the way.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn replace_binary(new: &Path, exe: &Path) -> Result<()> {
     let staged = with_suffix(exe, ".new");
     let _ = fs::remove_file(&staged);
@@ -99,10 +99,17 @@ pub(super) fn remove_leftovers() {
 /// Install the downloaded archive over the running app and return the
 /// command that starts the new version.
 #[cfg(target_os = "windows")]
-pub(super) fn install(archive: &Path, work: &Path, _version: &str) -> Result<Command> {
+pub(super) fn install(
+    archive: &Path,
+    work: &Path,
+    _version: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<Command> {
+    super::download::verify_file(archive, expected_size, expected_sha256)?;
     let exe = std::env::current_exe().localize("err_update_install")?;
     if archive.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-        return install_from_setup(archive, work, &exe);
+        return install_from_setup(archive, work, &exe, expected_sha256, expected_size);
     }
     let dir = exe.parent().ok_or_else(|| LocalizedError::new("err_update_install"))?;
     if !is_writable(dir) {
@@ -120,7 +127,7 @@ pub(super) fn install(archive: &Path, work: &Path, _version: &str) -> Result<Com
 }
 
 /// Argument that marks the detached helper started by `install_from_setup`:
-/// `--install-update <setup> <exe> <pid>`.
+/// `--install-update <setup> <exe> <pid> <sha256> <size>`.
 #[cfg(any(windows, test))]
 const UPDATE_INSTALL_ARG: &str = "--install-update";
 
@@ -132,11 +139,17 @@ enum InstallerArgs {
     Normal,
     /// The helper was started with a malformed command line.
     Invalid,
-    /// Install `setup` once process `pid` has exited, then start `exe`.
-    Install { setup: PathBuf, exe: PathBuf, pid: u32 },
+    /// Install `setup` once process `pid` has exited, after verifying SHA-256 and size, then start `exe`.
+    Install {
+        setup: PathBuf,
+        exe: PathBuf,
+        pid: u32,
+        sha256: String,
+        size: u64,
+    },
 }
 
-/// Only exactly the flag and its three values count, so an ordinary launch
+/// Only exactly the flag and its five values count, so an ordinary launch
 /// never installs an update.
 #[cfg(any(windows, test))]
 fn installer_args<I, S>(args: I) -> InstallerArgs
@@ -152,14 +165,25 @@ where
         return InstallerArgs::Normal;
     }
     match args.as_slice() {
-        [_, _, setup, exe, pid] => match pid.to_str().and_then(|pid| pid.parse().ok()) {
-            Some(pid) => InstallerArgs::Install {
+        [_, _, setup, exe, pid, sha256, size] => {
+            let (Some(pid), Some(sha256), Some(size)) = (
+                pid.to_str().and_then(|v| v.parse::<u32>().ok()),
+                sha256.to_str(),
+                size.to_str().and_then(|v| v.parse::<u64>().ok()),
+            ) else {
+                return InstallerArgs::Invalid;
+            };
+            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) || size == 0 {
+                return InstallerArgs::Invalid;
+            }
+            InstallerArgs::Install {
                 setup: PathBuf::from(setup),
                 exe: PathBuf::from(exe),
                 pid,
-            },
-            None => InstallerArgs::Invalid,
-        },
+                sha256: sha256.to_string(),
+                size,
+            }
+        }
         _ => InstallerArgs::Invalid,
     }
 }
@@ -168,7 +192,13 @@ where
 /// installed exe cannot be overwritten while it runs, so the helper must not
 /// be the installed image; it waits for `pid` to exit first.
 #[cfg(target_os = "windows")]
-fn install_from_setup(setup: &Path, work: &Path, exe: &Path) -> Result<Command> {
+fn install_from_setup(
+    setup: &Path,
+    work: &Path,
+    exe: &Path,
+    sha256: &str,
+    size: u64,
+) -> Result<Command> {
     let helper = work.join("switch-hosts-lite-update-helper.exe");
     let _ = fs::remove_file(&helper);
     fs::copy(exe, &helper).localize("err_update_install")?;
@@ -177,23 +207,54 @@ fn install_from_setup(setup: &Path, work: &Path, exe: &Path) -> Result<Command> 
         .arg(UPDATE_INSTALL_ARG)
         .arg(setup)
         .arg(exe)
-        .arg(std::process::id().to_string());
+        .arg(std::process::id().to_string())
+        .arg(sha256)
+        .arg(size.to_string());
     Ok(command)
 }
 
 /// When this process is the update helper started by `install_from_setup`, wait
-/// for the app to exit, run the installer elevated, and start the app again. An
-/// ordinary launch returns immediately.
+/// for the app to exit, re-verify the installer's SHA-256 and size, run it
+/// elevated, and start the app again. An ordinary launch returns immediately.
 #[cfg(target_os = "windows")]
 pub fn run_update_installer_helper() {
     match installer_args(std::env::args_os()) {
         InstallerArgs::Normal => {}
         InstallerArgs::Invalid => {
-            eprintln!("update helper: expected {UPDATE_INSTALL_ARG} <setup> <exe> <pid>");
+            eprintln!("update helper: expected {UPDATE_INSTALL_ARG} <setup> <exe> <pid> <sha256> <size>");
             std::process::exit(1);
         }
-        InstallerArgs::Install { setup, exe, pid } => {
+        InstallerArgs::Install {
+            setup,
+            exe,
+            pid,
+            sha256,
+            size,
+        } => {
+            let Ok(helper) = std::env::current_exe().and_then(fs::canonicalize) else {
+                std::process::exit(1);
+            };
+            let Ok(setup) = fs::canonicalize(&setup) else {
+                std::process::exit(1);
+            };
+            let Ok(exe) = fs::canonicalize(&exe) else {
+                std::process::exit(1);
+            };
+            if helper.file_name().is_none_or(|n| n != "switch-hosts-lite-update-helper.exe")
+                || helper.parent() != setup.parent()
+                || setup.extension().is_none_or(|e| !e.eq_ignore_ascii_case("exe"))
+                || !exe.is_file()
+                || exe.extension().is_none_or(|e| !e.eq_ignore_ascii_case("exe"))
+            {
+                eprintln!("update helper: invalid helper, setup, or executable path");
+                std::process::exit(1);
+            }
             wait_for_exit(pid);
+            if let Err(err) = super::download::verify_file(&setup, size, &sha256) {
+                eprintln!("update helper: verification failed: {err:#}");
+                let _ = fs::remove_file(&setup);
+                std::process::exit(1);
+            }
             let installed = crate::hosts::run_elevated_process(
                 &setup,
                 std::ffi::OsStr::new("/S"),
@@ -202,8 +263,6 @@ pub fn run_update_installer_helper() {
             if let Err(err) = &installed {
                 eprintln!("update helper: {err:#}");
             }
-            // The installer is a single file; its work directory holds only the
-            // running helper now, so it is removed on a later startup.
             let _ = fs::remove_file(&setup);
             if let Err(err) = start_command(&exe).spawn() {
                 eprintln!("update helper: restart failed: {err}");
@@ -273,7 +332,7 @@ fn start_command(exe: &Path) -> Command {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(super) fn install(_: &Path, _: &Path, _: &str) -> Result<Command> {
+pub(super) fn install(_: &Path, _: &Path, _: &str, _: &str, _: u64) -> Result<Command> {
     Err(LocalizedError::new("err_update_install").detail(std::env::consts::OS).into())
 }
 
@@ -287,18 +346,33 @@ mod tests {
         assert_eq!(installer_args(["app", "--other", "x"]), InstallerArgs::Normal);
         let setup = r"C:\Temp\setup.exe";
         let exe = r"C:\Program Files\App\app.exe";
+        let sha = "a".repeat(64);
         assert_eq!(
-            installer_args(["app", UPDATE_INSTALL_ARG, setup, exe, "42"]),
-            InstallerArgs::Install { setup: PathBuf::from(setup), exe: PathBuf::from(exe), pid: 42 }
+            installer_args(["app", UPDATE_INSTALL_ARG, setup, exe, "42", &sha, "1024"]),
+            InstallerArgs::Install {
+                setup: PathBuf::from(setup),
+                exe: PathBuf::from(exe),
+                pid: 42,
+                sha256: sha.clone(),
+                size: 1024,
+            }
         );
         assert_eq!(installer_args(["app", UPDATE_INSTALL_ARG]), InstallerArgs::Invalid);
         assert_eq!(installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe"]), InstallerArgs::Invalid);
         assert_eq!(
-            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "nope"]),
+            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "nope", &sha, "10"]),
             InstallerArgs::Invalid
         );
         assert_eq!(
-            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "1", "extra"]),
+            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "1", "short-sha", "10"]),
+            InstallerArgs::Invalid
+        );
+        assert_eq!(
+            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "1", &sha, "0"]),
+            InstallerArgs::Invalid
+        );
+        assert_eq!(
+            installer_args(["app", UPDATE_INSTALL_ARG, "setup", "exe", "1", &sha, "10", "extra"]),
             InstallerArgs::Invalid
         );
     }

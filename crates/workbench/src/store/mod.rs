@@ -151,220 +151,133 @@ fn default_true() -> bool {
     true
 }
 
+use crate::backend::{DesktopBackend, WorkbenchBackend};
+
 pub fn data_dir() -> PathBuf {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("SwitchHostsLite")
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        PathBuf::from("/virtual/switch-hosts-lite")
-    }
+    DesktopBackend.data_dir()
 }
 
-#[cfg(target_family = "wasm")]
-fn wasm_storage_key(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("data.json");
-    format!("shl_v2_{name}")
-}
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_family = "wasm")]
-pub fn reset_wasm_storage() {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        for prefix in ["shl_v1_", "shl_v2_"] {
-            for name in ["data.json", "settings.json", "history.json"] {
-                let _ = storage.remove_item(&format!("{prefix}{name}"));
-            }
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    // Write a sibling file first, so a crash mid-write never leaves a truncated file.
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
-}
-
-#[cfg(target_family = "wasm")]
-fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(bytes)?;
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(&wasm_storage_key(path), text);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string());
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write {}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write {}", path.display()));
     }
     Ok(())
 }
 
-pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn write_atomic_json(backend: &dyn WorkbenchBackend, path: &Path, bytes: &[u8]) -> Result<()> {
+    backend.write_storage(path, bytes)
+}
+
+pub(crate) fn write_json(backend: &dyn WorkbenchBackend, path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    write_atomic_json(path, &bytes)
+    write_atomic_json(backend, path, &bytes)
 }
 
-pub(crate) fn write_json_compact(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json_compact(backend: &dyn WorkbenchBackend, path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
-    write_atomic_json(path, &bytes)
+    write_atomic_json(backend, path, &bytes)
 }
 
-/// Serializes `data.json` writes across background saves and quit flushes so
-/// an older snapshot can never overwrite a newer one.
-static STORE_WRITE_LOCK: Mutex<u64> = Mutex::new(0);
+/// Serializes `data.json` writes for a single workbench instance across
+/// background saves and quit flushes so an older snapshot never overwrites
+/// a newer one, without cross-instance global sequence contention.
+#[derive(Clone, Default)]
+pub struct StoreWriteGate(std::sync::Arc<Mutex<u64>>);
 
-/// Read a JSON file, or `default()` when it is missing or unreadable.
-pub(crate) fn load_json<T: DeserializeOwned>(path: &Path, default: impl FnOnce() -> T) -> T {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
-                eprintln!("failed to parse {}: {err}", path.display());
-                // Keep the unreadable file, the next save would overwrite it.
-                fs::rename(path, path.with_extension("json.bak")).ok();
-                default()
-            }),
-            Err(_) => default(),
-        }
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        let key = wasm_storage_key(path);
-        let saved = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item(&key).ok().flatten());
-        match saved {
-            Some(text) => serde_json::from_str(&text).unwrap_or_else(|_| default()),
-            None => default(),
-        }
-    }
-}
-
-impl Store {
-    fn path() -> PathBuf {
-        data_dir().join("data.json")
-    }
-
-    pub fn load() -> Self {
-        load_json(&Self::path(), Self::with_defaults)
-    }
-
-    #[cfg(any(target_family = "wasm", test))]
-    fn wasm_demo_defaults() -> Self {
-        use crate::browser::{BrowserKind, BrowserProfile, ProfileMode, TILE_PALETTE};
-
-        let mut local_dev = Item::new(ItemKind::Local, "Local Dev");
-        local_dev.on = true;
-        local_dev.content =
-            "# Local web services\n127.0.0.1 app.local\n127.0.0.1 api.local\n127.0.0.1 admin.local\n"
-                .to_string();
-
-        let mut auth_svc = Item::new(ItemKind::Local, "Auth Service");
-        auth_svc.on = true;
-        auth_svc.content =
-            "127.0.0.1 auth.svc.local\n127.0.0.1 oauth.svc.local\n".to_string();
-
-        let mut gw_svc = Item::new(ItemKind::Local, "API Gateway");
-        gw_svc.on = true;
-        gw_svc.content = "127.0.0.1 gateway.svc.local\n".to_string();
-
-        let mut metrics = Item::new(ItemKind::Local, "Metrics");
-        metrics.on = false;
-        metrics.content =
-            "127.0.0.1 prometheus.local\n127.0.0.1 grafana.local\n".to_string();
-
-        let mut micro = Item::new(ItemKind::Folder, "Microservices");
-        micro.on = true;
-        micro.folder_mode = FolderMode::Multi;
-        let auth_id = auth_svc.id.clone();
-        let gw_id = gw_svc.id.clone();
-        micro.children = vec![auth_svc, gw_svc, metrics];
-
-        let mut staging = Item::new(ItemKind::Local, "Staging APIs");
-        staging.on = false;
-        staging.content =
-            "# Staging cluster\n10.20.30.40 staging.example.com\n10.20.30.41 api.staging.example.com\n"
-                .to_string();
-
-        let mut adblock = Item::new(ItemKind::Local, "Ad & Tracker Block");
-        adblock.on = false;
-        adblock.content =
-            "# Sinkhole demo\n0.0.0.0 ads.tracker.example\n0.0.0.0 telemetry.example\n".to_string();
-
-        let mut chrome_local = BrowserProfile::new("Local Dev (Chrome)");
-        chrome_local.browser = BrowserKind::Chrome;
-        chrome_local.mode = ProfileMode::Independent;
-        chrome_local.tile_color = Some(TILE_PALETTE[5]);
-        chrome_local.switches = vec![local_dev.id.clone(), micro.id.clone(), auth_id, gw_id];
-
-        let mut edge_staging = BrowserProfile::new("Staging QA (Edge)");
-        edge_staging.browser = BrowserKind::Edge;
-        edge_staging.mode = ProfileMode::Independent;
-        edge_staging.tile_color = Some(TILE_PALETTE[1]);
-        edge_staging.switches = vec![staging.id.clone()];
-
-        let mut chrome_incognito = BrowserProfile::new("Clean Incognito (Chrome)");
-        chrome_incognito.browser = BrowserKind::Chrome;
-        chrome_incognito.mode = ProfileMode::Ephemeral;
-        chrome_incognito.tile_color = Some(TILE_PALETTE[3]);
-        chrome_incognito.switches = vec![local_dev.id.clone(), adblock.id.clone()];
-
-        Self {
-            items: vec![local_dev, micro, staging, adblock],
-            trash: Vec::new(),
-            profiles: vec![chrome_local, edge_staging, chrome_incognito],
-            trash_profiles: Vec::new(),
-            multi_select: true,
-        }
-    }
-
-    fn with_defaults() -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            Self {
-                items: Vec::new(),
-                trash: Vec::new(),
-                profiles: Vec::new(),
-                trash_profiles: Vec::new(),
-                multi_select: true,
-            }
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            let store = Self::wasm_demo_defaults();
-            let _ = crate::hosts::apply(&store.enabled_content());
-            store
-        }
-    }
-
-    pub fn save(&self) -> Result<()> {
-        write_json_compact(&Self::path(), self)
-    }
-
-    pub fn save_if_latest(&self, seq: u64) -> Result<()> {
-        let mut written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+impl StoreWriteGate {
+    pub fn save_if_latest(
+        &self,
+        store: &Store,
+        backend: &dyn WorkbenchBackend,
+        seq: u64,
+    ) -> Result<()> {
+        let mut written = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if seq <= *written {
             return Ok(());
         }
-        self.save()?;
+        store.save(backend)?;
         *written = seq;
         Ok(())
     }
 
-    pub fn save_sync(&self, seq: u64) -> Result<()> {
-        let mut written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        self.save()?;
+    pub fn save_sync(
+        &self,
+        store: &Store,
+        backend: &dyn WorkbenchBackend,
+        seq: u64,
+    ) -> Result<()> {
+        let mut written = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        store.save(backend)?;
         *written = (*written).max(seq);
         Ok(())
     }
 
-    pub fn wait_pending_saves() {
-        let _written = STORE_WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    pub fn wait_pending(&self) {
+        let _written = self.0.lock().unwrap_or_else(|err| err.into_inner());
+    }
+}
+
+/// Read a JSON file, or `default()` when it is missing or unreadable.
+pub(crate) fn load_json<T: DeserializeOwned>(
+    backend: &dyn WorkbenchBackend,
+    path: &Path,
+    default: impl FnOnce() -> T,
+) -> T {
+    match backend.read_storage(path) {
+        Some(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
+            eprintln!("failed to parse {}: {err}", path.display());
+            // Keep the unreadable file, the next save would overwrite it.
+            backend.on_corrupt_storage(path);
+            default()
+        }),
+        None => default(),
+    }
+}
+
+impl Store {
+    fn path(backend: &dyn WorkbenchBackend) -> PathBuf {
+        backend.data_dir().join("data.json")
+    }
+
+    pub fn load(backend: &dyn WorkbenchBackend) -> Self {
+        load_json(backend, &Self::path(backend), || backend.default_store())
+    }
+
+    pub fn save(&self, backend: &dyn WorkbenchBackend) -> Result<()> {
+        write_json_compact(backend, &Self::path(backend), self)
     }
 
     pub fn has_trash(&self) -> bool {
@@ -459,7 +372,7 @@ mod tests {
     #[test]
     fn fresh_store_has_no_items() {
         let path = std::env::temp_dir().join(format!("shl-missing-{}.json", new_id()));
-        let store = load_json(&path, Store::with_defaults);
+        let store = load_json(&DesktopBackend, &path, || DesktopBackend.default_store());
         assert!(store.items.is_empty() && store.trash.is_empty());
         assert!(store.multi_select);
         assert!(!store.has_trash());
@@ -467,28 +380,58 @@ mod tests {
     }
 
     #[test]
-    fn wasm_demo_defaults_seeds_hosts_and_browser_profiles() {
-        use crate::browser::{BrowserKind, ProfileMode};
-
-        let store = Store::wasm_demo_defaults();
-        assert_eq!(store.items.len(), 4);
-        assert_eq!(store.profiles.len(), 3);
-
-        assert_eq!(store.profiles[0].browser, BrowserKind::Chrome);
-        assert_eq!(store.profiles[0].mode, ProfileMode::Independent);
-        assert_eq!(store.profiles[1].browser, BrowserKind::Edge);
-        assert_eq!(store.profiles[1].mode, ProfileMode::Independent);
-        assert_eq!(store.profiles[2].browser, BrowserKind::Chrome);
-        assert_eq!(store.profiles[2].mode, ProfileMode::Ephemeral);
-
-        for profile in &store.profiles {
-            assert!(!profile.switches.is_empty());
-            let text = store.switched_content(&profile.switches);
-            assert!(
-                count_rules(&text) > 0,
-                "demo profile {} should resolve to at least one host rule",
-                profile.name
-            );
+    fn separate_write_gates_do_not_suppress_new_instance_saves() {
+        struct MemoryBackend {
+            dir: PathBuf,
+            saved: Mutex<Vec<String>>,
         }
+
+        impl WorkbenchBackend for MemoryBackend {
+            fn data_dir(&self) -> PathBuf {
+                self.dir.clone()
+            }
+            fn read_storage(&self, _path: &Path) -> Option<String> {
+                None
+            }
+            fn write_storage(&self, _path: &Path, bytes: &[u8]) -> Result<()> {
+                self.saved
+                    .lock()
+                    .unwrap()
+                    .push(std::str::from_utf8(bytes)?.to_string());
+                Ok(())
+            }
+            fn hosts_stamp(&self) -> Option<crate::backend::HostsStamp> {
+                None
+            }
+            fn read_system_hosts(&self) -> String {
+                String::new()
+            }
+            fn read_current_hosts(&self) -> Result<String> {
+                Ok(String::new())
+            }
+            fn write_hosts_raw(&self, _content: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let backend = MemoryBackend {
+            dir: PathBuf::from("/mem"),
+            saved: Mutex::new(Vec::new()),
+        };
+        let gate_a = StoreWriteGate::default();
+        let gate_b = StoreWriteGate::default();
+        let store_v1 = test_helpers::make_store(vec![test_helpers::local("v1", "1.1.1.1 a", false)], true);
+        let store_v2 = test_helpers::make_store(vec![test_helpers::local("v2", "2.2.2.2 b", false)], true);
+
+        gate_a.save_if_latest(&store_v2, &backend, 2).unwrap();
+        // Stale seq on the same gate is skipped.
+        gate_a.save_if_latest(&store_v1, &backend, 1).unwrap();
+        // New instance with its own gate persists seq = 1 immediately.
+        gate_b.save_if_latest(&store_v1, &backend, 1).unwrap();
+
+        let saved = backend.saved.lock().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].contains("v2"));
+        assert!(saved[1].contains("v1"));
     }
 }

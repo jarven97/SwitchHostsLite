@@ -331,6 +331,8 @@ impl BrowserProfile {
         let manual = self.path.trim();
         if manual.is_empty() {
             self.browser.detected_path()
+        } else if manual.starts_with(r"\\") || manual.starts_with("//") {
+            None
         } else {
             Some(PathBuf::from(manual))
         }

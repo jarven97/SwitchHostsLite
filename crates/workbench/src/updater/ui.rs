@@ -22,7 +22,10 @@ use super::download::{
     Cancelled, download, fetch_manifest, remove_stale_update_dirs, resolve_source, work_dir,
 };
 use super::install::remove_leftovers;
-use super::version::{due, evaluate, is_configured, needs_confirm, platform_key, url_file_name};
+use super::version::{
+    due, evaluate, is_configured, is_trusted_release_page_url, needs_confirm, platform_key,
+    url_file_name,
+};
 use super::{CURRENT_VERSION, PROGRESS_INTERVAL, Release, STARTUP_DELAY, Source};
 use crate::i18n::{Localize as _, LocalizedError, error_text};
 use crate::settings::Settings;
@@ -48,6 +51,8 @@ struct Job {
     work: Option<PathBuf>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     version: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    sha256: String,
 }
 
 enum Phase {
@@ -290,7 +295,11 @@ fn open_dialog(release: Rc<Release>, source: Source, cx: &mut App) {
                     Button::new("update-page")
                         .link()
                         .label(t!("open_download_page"))
-                        .on_click(move |_, _, cx| cx.open_url(&page_url)),
+                        .on_click(move |_, _, cx| {
+                            if is_trusted_release_page_url(&page_url) {
+                                cx.open_url(&page_url);
+                            }
+                        }),
                 )
                 .child(
                     h_flex()
@@ -440,6 +449,7 @@ fn start_update(release: Rc<Release>, dir: Option<PathBuf>, cx: &mut App) {
         archive: archive.clone(),
         work: work.clone(),
         version: release.version.clone(),
+        sha256: asset.sha256.clone(),
     });
     cx.refresh_windows();
 
@@ -529,7 +539,12 @@ fn install_ready(cx: &mut App) {
     if !matches!(job.phase, Phase::Ready) {
         return;
     }
-    let (archive, version) = (job.archive.clone(), job.version.clone());
+    let (archive, version, sha256, total) = (
+        job.archive.clone(),
+        job.version.clone(),
+        job.sha256.clone(),
+        job.total,
+    );
     if !archive.exists() {
         forget_stale_package(cx);
         return;
@@ -542,7 +557,7 @@ fn install_ready(cx: &mut App) {
         let installed = cx
             .background_executor()
             .spawn(async move {
-                let relaunch = super::install::install(&archive, &work, &version);
+                let relaunch = super::install::install(&archive, &work, &version, &sha256, total);
                 if relaunch.is_err() {
                     let _ = fs::remove_dir_all(&work);
                 }
@@ -583,7 +598,8 @@ fn restart(mut relaunch: Command, cx: &mut App) {
         set_phase(Phase::Failed(err.message()), cx);
         return;
     }
-    if let Err(err) = Settings::global(cx).save() {
+    let backend = crate::backend::WorkbenchService::from_app(cx);
+    if let Err(err) = Settings::global(cx).save(&*backend) {
         eprintln!("save settings failed: {err:#}");
     }
     cx.dispatch_action(&crate::Quit);
@@ -605,6 +621,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             phase: Phase::Ready,
             archive: archive.clone(),
+            sha256: String::new(),
             work: None,
             version: String::new(),
         };

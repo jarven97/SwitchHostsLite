@@ -37,7 +37,7 @@ fn api_source(repo: &str) -> Result<Source> {
 /// they do not share the API's anonymous rate limit.
 fn web_source(repo: &str) -> Result<Source> {
     let feed = get_text(&format!("https://github.com/{repo}/releases.atom"))?;
-    let tags = atom_tags(&feed);
+    let tags = atom_tags(&feed, repo);
     let tag = newest_tag(&tags).ok_or_else(|| LocalizedError::new("err_update_releases"))?;
     let html = get_text(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))?;
     let manifest_url =
@@ -49,7 +49,7 @@ fn web_source(repo: &str) -> Result<Source> {
 }
 
 fn get_text(url: &str) -> Result<String> {
-    let mut body = http::get(url, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).localize("err_network")?;
+    let mut body = http::get_https(url, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).localize("err_network")?;
     let mut text = String::new();
     body.read_to_string(&mut text).localize("err_network")?;
     body.finish().localize("err_network")?;
@@ -57,7 +57,7 @@ fn get_text(url: &str) -> Result<String> {
 }
 
 pub(super) fn fetch_manifest(url: &str) -> Result<Manifest> {
-    let mut body = http::get(url, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).localize("err_network")?;
+    let mut body = http::get_https(url, MANIFEST_TIMEOUT, MAX_MANIFEST_BYTES).localize("err_network")?;
     let mut text = String::new();
     body.read_to_string(&mut text).localize("err_network")?;
     body.finish().localize("err_network")?;
@@ -93,9 +93,36 @@ pub(super) fn verify(size: u64, sha256: &str, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
+/// Re-hash an already downloaded file on disk against expected size and SHA-256.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn verify_file(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<()> {
+    let mut file = fs::File::open(path).localize("err_update_checksum")?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf).localize("err_update_checksum")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    if size != expected_size {
+        let detail = format!("size {size}, expected {expected_size}");
+        return Err(LocalizedError::new("err_update_checksum").detail(detail).into());
+    }
+    let actual = hex(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        let detail = format!("sha256 {actual}, expected {expected_sha256}");
+        return Err(LocalizedError::new("err_update_checksum").detail(detail).into());
+    }
+    Ok(())
+}
+
 /// Download `asset` to `dest`, counting bytes in `progress`, then verify it.
 pub(super) fn download(asset: &Asset, dest: &Path, progress: &AtomicU64, cancel: &AtomicBool) -> Result<()> {
-    let mut body = http::get(&asset.url, DOWNLOAD_TIMEOUT, asset.size).localize("err_update_download")?;
+    let mut body = http::get_https(&asset.url, DOWNLOAD_TIMEOUT, asset.size).localize("err_update_download")?;
     let mut file = fs::File::create(dest).localize("err_update_download")?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 64 * 1024];
@@ -120,11 +147,27 @@ pub(super) fn download(asset: &Asset, dest: &Path, progress: &AtomicU64, cancel:
     verify(size, &hex(&hasher.finalize()), asset)
 }
 
-/// A fresh scratch directory for one update.
+/// A fresh, uniquely named scratch directory for one update.
 pub(super) fn work_dir(version: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("switch-hosts-lite-update-{version}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).localize("err_update_download")?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let safe_version: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let safe_version = if safe_version.is_empty() || safe_version == "." || safe_version == ".." {
+        "pkg"
+    } else {
+        safe_version.as_str()
+    };
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("switch-hosts-lite-update-{safe_version}-{pid}-{seq}"));
+    fs::create_dir(&dir).localize("err_update_download")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     Ok(dir)
 }
 

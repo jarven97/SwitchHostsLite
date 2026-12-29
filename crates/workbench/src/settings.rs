@@ -5,8 +5,9 @@ use gpui_kit::component::ThemeMode;
 use gpui_kit::{App, Global, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{WorkbenchBackend, WorkbenchService};
 use crate::i18n::Lang;
-use crate::store::{data_dir, load_json, write_json};
+use crate::store::{load_json, write_json};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,23 +145,24 @@ fn is_default_info_width(value: &u32) -> bool {
 impl Global for Settings {}
 
 impl Settings {
-    pub fn load() -> Self {
-        load_json(&data_dir().join("settings.json"), Self::default)
+    pub fn load(backend: &dyn WorkbenchBackend) -> Self {
+        load_json(backend, &backend.data_dir().join("settings.json"), Self::default)
     }
 
-    pub fn save(&self) -> Result<()> {
-        write_json(&data_dir().join("settings.json"), self)
+    pub fn save(&self, backend: &dyn WorkbenchBackend) -> Result<()> {
+        write_json(backend, &backend.data_dir().join("settings.json"), self)
     }
 
     pub fn global(cx: &App) -> Self {
         cx.try_global::<Self>().cloned().unwrap_or_default()
     }
 
-    /// Change the settings and write them to disk.
+    /// Change the settings and write them to disk using the app's injected backend.
     pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         let mut settings = Self::global(cx);
         f(&mut settings);
-        if let Err(err) = settings.save() {
+        let backend = WorkbenchService::from_app(cx);
+        if let Err(err) = settings.save(&*backend) {
             eprintln!("save settings failed: {err:#}");
         }
         cx.set_global(settings);

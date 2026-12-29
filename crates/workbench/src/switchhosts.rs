@@ -253,6 +253,9 @@ fn parse_profiles(value: &Value, ids: &HashMap<String, String>) -> Option<Vec<Br
             .filter_map(|v| BrowserProfile::deserialize(v).ok())
             .map(|mut profile| {
                 profile.id = new_id();
+                // Do not trust executable paths from imported backups (prevents
+                // arbitrary binary launch and Windows UNC/NTLM icon probing).
+                profile.path.clear();
                 profile.switches = profile.switches.iter().filter_map(|id| ids.get(id).cloned()).collect();
                 profile.collapsed = profile.collapsed.iter().filter_map(|id| ids.get(id).cloned()).collect();
                 profile.custom_image = false;
