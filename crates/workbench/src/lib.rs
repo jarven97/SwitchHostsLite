@@ -14,7 +14,7 @@ pub mod panels;
 pub mod platform;
 pub mod remote;
 pub mod settings;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod singleton;
 pub mod store;
 pub mod switchhosts;

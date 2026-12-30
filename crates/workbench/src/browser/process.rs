@@ -12,7 +12,7 @@ use super::rules::{has_tile_mark, launch_args, user_data_arg};
 #[cfg(windows)]
 use super::rules::{default_user_data_dir, user_data_dir};
 use super::{BrowserKind, BrowserProfile};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 use super::ProfileMode;
 
 /// How long the Windows stop waits for the browser to exit gracefully after
@@ -25,7 +25,7 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Whether the browser's everyday instance is open — the one with no
 /// `--user-data-dir`, so instances started for other profiles never count.
 pub fn default_running(kind: BrowserKind) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         command_lines().iter().any(|line| is_default_main(line, kind))
     }
@@ -34,7 +34,7 @@ pub fn default_running(kind: BrowserKind) -> bool {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         crate::windows::is_singleton_running(&default_user_data_dir(kind, &local))
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = kind;
         false
@@ -43,13 +43,13 @@ pub fn default_running(kind: BrowserKind) -> bool {
 
 /// Ids of profiles whose own browser instance is running. Instances started
 /// before this app process (or by an earlier session) are found through the
-/// profile's user-data-dir: macOS matches it in process command lines, Windows
+/// profile's user-data-dir: Unix matches it in process command lines, Windows
 /// probes Chromium's singleton message window / lockfile.
 pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path) -> HashSet<String> {
     if profiles.is_empty() {
         return HashSet::new();
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         matching_profiles(&command_lines(), profiles, data_dir, tmp)
     }
@@ -66,14 +66,14 @@ pub fn running_profiles(profiles: &[BrowserProfile], data_dir: &Path, tmp: &Path
             .map(|profile| profile.id.clone())
             .collect()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (profiles, data_dir, tmp);
         HashSet::new()
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn command_has_exact_arg(command: &str, arg: &str) -> bool {
     let mut rest = command;
     while let Some(pos) = rest.find(arg) {
@@ -88,7 +88,7 @@ fn command_has_exact_arg(command: &str, arg: &str) -> bool {
     false
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn matching_profiles(
     lines: &[String],
     profiles: &[BrowserProfile],
@@ -112,9 +112,30 @@ fn matching_profiles(
         .collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_default_main(line: &str, kind: BrowserKind) -> bool {
+    if line.contains("--user-data-dir") || line.contains("--type=") {
+        return false;
+    }
+    let Some(argv0) = line.split_whitespace().next() else {
+        return false;
+    };
+    let bin = argv0.rsplit('/').next().unwrap_or(argv0);
+    match kind {
+        BrowserKind::Chrome => matches!(
+            bin,
+            "chrome" | "google-chrome" | "google-chrome-stable" | "chromium" | "chromium-browser"
+        ),
+        BrowserKind::Edge => matches!(
+            bin,
+            "msedge" | "microsoft-edge" | "microsoft-edge-stable" | "microsoft-edge-beta"
+        ),
+    }
+}
+
 /// Whether a command line is the browser's everyday process: the executable
 /// itself, without a `--user-data-dir` and without the `--type=` helper marker.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn is_default_main(line: &str, kind: BrowserKind) -> bool {
     if line.contains("--user-data-dir") || line.contains("--type=") {
         return false;
@@ -123,22 +144,26 @@ fn is_default_main(line: &str, kind: BrowserKind) -> bool {
     {
         line.contains(&format!("{}.app/Contents/MacOS/", kind.bundle()))
     }
+    #[cfg(target_os = "linux")]
+    {
+        is_linux_default_main(line, kind)
+    }
     #[cfg(windows)]
     {
         line.to_lowercase().contains(&format!("\\{}", kind.exe_name()))
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = kind;
         false
     }
 }
 
-/// Command lines of all processes, used by the macOS detection path.
-#[cfg(target_os = "macos")]
+/// Command lines of all processes, used by the Unix detection path.
+#[cfg(unix)]
 fn command_lines() -> Vec<String> {
     Command::new("ps")
-        .args(["-axo", "command"])
+        .args(["-axww", "-o", "command="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -161,12 +186,12 @@ pub fn stop(
     tmp: &Path,
     launched_pid: Option<u32>,
 ) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let _ = launched_pid;
         let arg = user_data_arg(profile, data_dir, tmp);
         let Ok(output) = Command::new("ps")
-            .args(["-axo", "pid=,command="])
+            .args(["-axww", "-o", "pid=,command="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -217,7 +242,7 @@ pub fn stop(
             .status()
             .is_ok_and(|status| status.success())
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (profile, data_dir, tmp, launched_pid, &user_data_arg);
         false
@@ -226,18 +251,18 @@ pub fn stop(
 
 /// The browser process (no `--type=`) whose command line holds `arg`. Falls
 /// back to every match if the main process is not listed.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn main_process_pids(ps_output: &str, arg: &str) -> Vec<u32> {
     main_pids(ps_output, |command| command_has_exact_arg(command, arg))
 }
 
 /// The everyday browser's processes, matched by name instead of a directory.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn default_main_pids(ps_output: &str, kind: BrowserKind) -> Vec<u32> {
     main_pids(ps_output, |command| is_default_main(command, kind))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn main_pids(ps_output: &str, wanted: impl Fn(&str) -> bool) -> Vec<u32> {
     let matches: Vec<(u32, bool)> = ps_output
         .lines()
@@ -434,6 +459,19 @@ mod tests {
     #[test]
     fn running_profiles_empty_slice_returns_empty() {
         assert!(running_profiles(&[], Path::new("/data"), Path::new("/tmp")).is_empty());
+    }
+
+    #[test]
+    fn linux_default_browser_matching_ignores_helpers_and_profiles() {
+        assert!(is_linux_default_main("/opt/google/chrome/chrome --restore-last-session", BrowserKind::Chrome));
+        assert!(is_linux_default_main("/usr/bin/chromium", BrowserKind::Chrome));
+        assert!(!is_linux_default_main("/opt/google/chrome/chrome --type=renderer", BrowserKind::Chrome));
+        assert!(!is_linux_default_main(
+            "/opt/google/chrome/chrome --user-data-dir=/data/p1",
+            BrowserKind::Chrome
+        ));
+        assert!(is_linux_default_main("/opt/microsoft/msedge/msedge", BrowserKind::Edge));
+        assert!(!is_linux_default_main("/opt/microsoft/msedge/msedge", BrowserKind::Chrome));
     }
 
     #[test]

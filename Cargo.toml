@@ -17,7 +17,7 @@ repository = "https://github.com/jarven97/SwitchHostsLite"
 anyhow = "1.0.104"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
-gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 rust-i18n = "4.2.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -44,6 +44,8 @@ opt-level = 3
 [profile.release.package.gpui_platform_apple]
 opt-level = 3
 [profile.release.package.gpui_platform_macos]
+opt-level = 3
+[profile.release.package.gpui_platform_linux]
 opt-level = 3
 [profile.release.package.gpui_platform_windows]
 opt-level = 3

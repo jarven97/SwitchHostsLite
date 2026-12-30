@@ -72,7 +72,7 @@ impl SwitchHostsApp {
                 }
             }))
             .child(attachment)
-            .when(hovered && !locked, |this| {
+            .when(cfg!(any(target_os = "macos", windows)) && hovered && !locked, |this| {
                 this.child(
                     div()
                         .absolute()

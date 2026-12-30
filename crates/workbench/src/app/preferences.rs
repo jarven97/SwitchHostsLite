@@ -20,13 +20,13 @@ use rust_i18n::t;
 
 use super::ui_helpers::form_section;
 use super::{SwitchHostsApp, TOP_BAR_HEIGHT};
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::autostart;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use gpui_kit::component::notification::Notification;
 use crate::backend::WorkbenchService;
 use crate::i18n::Lang;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::i18n::error_text;
 use crate::settings::{LanguagePref, Settings, ThemePref};
 use crate::{highlight, themes};
@@ -330,40 +330,42 @@ impl SwitchHostsApp {
                         Settings::update(cx, |s| s.check_updates = checked);
                     });
 
-                #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
+                #[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(unused_mut))]
                 let mut general = v_flex().gap_3().child(multi_select).child(check_updates);
-                #[cfg(any(target_os = "macos", windows))]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
-                    let start_in_tray = Checkbox::new("pref-start-in-tray")
-                        .label(SharedString::from(t!("start_in_tray")))
-                        .checked(settings.start_in_tray)
-                        .disabled(!settings.launch_at_login)
-                        .when(settings.launch_at_login, |this| this.cursor_pointer())
-                        .on_click(|checked: &bool, _, cx| {
-                            let checked = *checked;
-                            Settings::update(cx, |s| s.start_in_tray = checked);
-                        });
-                    general = general
-                        .child(
-                            Checkbox::new("pref-launch-at-login")
-                                .label(SharedString::from(t!("launch_at_login")))
-                                .checked(settings.launch_at_login)
-                                .cursor_pointer()
-                                .on_click(|checked: &bool, window, cx| {
-                                    let checked = *checked;
-                                    if let Err(err) = autostart::set(checked) {
-                                        window.push_notification(
-                                            Notification::error(error_text(&err)),
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    Settings::update(cx, |s| s.launch_at_login = checked);
-                                    // Toggle the tray option's enabled state with it.
-                                    cx.refresh_windows();
-                                }),
-                        )
-                        .child(start_in_tray);
+                    general = general.child(
+                        Checkbox::new("pref-launch-at-login")
+                            .label(SharedString::from(t!("launch_at_login")))
+                            .checked(settings.launch_at_login)
+                            .cursor_pointer()
+                            .on_click(|checked: &bool, window, cx| {
+                                let checked = *checked;
+                                if let Err(err) = autostart::set(checked) {
+                                    window.push_notification(
+                                        Notification::error(error_text(&err)),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                Settings::update(cx, |s| s.launch_at_login = checked);
+                                // Toggle the tray option's enabled state with it.
+                                cx.refresh_windows();
+                            }),
+                    );
+                    #[cfg(any(target_os = "macos", windows))]
+                    {
+                        let start_in_tray = Checkbox::new("pref-start-in-tray")
+                            .label(SharedString::from(t!("start_in_tray")))
+                            .checked(settings.start_in_tray)
+                            .disabled(!settings.launch_at_login)
+                            .when(settings.launch_at_login, |this| this.cursor_pointer())
+                            .on_click(|checked: &bool, _, cx| {
+                                let checked = *checked;
+                                Settings::update(cx, |s| s.start_in_tray = checked);
+                            });
+                        general = general.child(start_in_tray);
+                    }
                 }
 
                 let fg = cx.theme().foreground;

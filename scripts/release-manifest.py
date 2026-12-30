@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write latest.json and SHA256SUMS.txt for the release assets in a directory.
 
-Asset contract (all six keys are required unless --allow-partial is passed):
+Asset contract (all eight keys are required unless --allow-partial is passed):
   macos-aarch64 / macos-x86_64         -> ZIP fallback
   macos-aarch64-dmg / macos-x86_64-dmg -> preferred macOS disk image
   windows-x86_64 / windows-aarch64     -> NSIS setup.exe
+  linux-x86_64 / linux-aarch64         -> Debian .deb package
 
 Usage:
   scripts/release-manifest.py --dir DIR --version 1.2.3 --repo owner/name \
@@ -26,6 +27,9 @@ PACKAGE = re.compile(
     r"(?P<platform>macos-(?:aarch64|x86_64)|windows-(?:x86_64|aarch64))"
     r"(?P<suffix>-setup|-dmg)?\.(?P<ext>zip|exe|dmg)$"
 )
+LINUX_DEB = re.compile(
+    r"^switchhost-lite_{version}_linux_(?P<deb_arch>amd64|arm64)\.deb$"
+)
 EXPECTED_KEYS = {
     "macos-aarch64",
     "macos-aarch64-dmg",
@@ -33,10 +37,20 @@ EXPECTED_KEYS = {
     "macos-x86_64-dmg",
     "windows-x86_64",
     "windows-aarch64",
+    "linux-x86_64",
+    "linux-aarch64",
 }
 
 
-def asset_key(name: str, pattern: re.Pattern[str]) -> str | None:
+def asset_key(
+    name: str,
+    pattern: re.Pattern[str],
+    linux_pattern: re.Pattern[str] | None = None,
+) -> str | None:
+    if linux_pattern is not None:
+        deb = linux_pattern.match(name)
+        if deb is not None:
+            return {"amd64": "linux-x86_64", "arm64": "linux-aarch64"}[deb["deb_arch"]]
     match = pattern.match(name)
     if match is None:
         return None
@@ -65,20 +79,22 @@ def main() -> int:
     parser.add_argument("--tag")
     parser.add_argument("--notes-file", type=pathlib.Path)
     parser.add_argument("--base-url", help="Override download URL, e.g. for a local test server")
-    parser.add_argument("--allow-partial", action="store_true", help="Allow fewer than all 6 release keys (for local testing)")
+    parser.add_argument("--allow-partial", action="store_true", help="Allow fewer than all 8 release keys (for local testing)")
     args = parser.parse_args()
 
     tag = args.tag or f"v{args.version}"
     base_url = (args.base_url or f"https://github.com/{args.repo}/releases/download/{tag}").rstrip("/")
     notes = args.notes_file.read_text(encoding="utf-8").strip() if args.notes_file else ""
-    pattern = re.compile(PACKAGE.pattern.format(version=re.escape(args.version)))
+    escaped_version = re.escape(args.version)
+    pattern = re.compile(PACKAGE.pattern.format(version=escaped_version))
+    linux_pattern = re.compile(LINUX_DEB.pattern.format(version=escaped_version))
 
     files = sorted(
         p for p in args.dir.iterdir() if p.is_file() and p.name not in ("latest.json", "SHA256SUMS.txt")
     )
     assets: dict[str, dict[str, object]] = {}
     for path in files:
-        key = asset_key(path.name, pattern)
+        key = asset_key(path.name, pattern, linux_pattern)
         if key is None:
             continue
         if key in assets:
@@ -90,7 +106,7 @@ def main() -> int:
             "size": path.stat().st_size,
         }
     if not assets:
-        print(f"error: no SwitchHostsLite-{args.version}-* packages in {args.dir}", file=sys.stderr)
+        print(f"error: no SwitchHostsLite-{args.version}-* or switchhost-lite_{args.version}_* packages in {args.dir}", file=sys.stderr)
         return 1
     if not args.allow_partial:
         missing = EXPECTED_KEYS - assets.keys()

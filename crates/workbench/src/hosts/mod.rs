@@ -1,6 +1,8 @@
 //! System hosts file reading, managed-block synthesis, atomic temp staging,
 //! and platform-specific privileged writes.
 
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(windows, test))]
@@ -11,7 +13,7 @@ use std::{
     io,
     path::Path,
 };
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 use std::{
     fs::OpenOptions,
     io::Write as _,
@@ -207,10 +209,14 @@ pub(crate) fn desktop_write_raw(content: &str) -> Result<()> {
         Ok(()) => {
             #[cfg(windows)]
             windows::flush_dns();
+            #[cfg(target_os = "linux")]
+            linux::flush_dns();
             Ok(())
         }
         #[cfg(target_os = "macos")]
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => macos::write_elevated(&content),
+        #[cfg(target_os = "linux")]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => linux::write_elevated(&content),
         #[cfg(windows)]
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => windows::write_elevated(&content),
         Err(err) if is_locked(&err) => Err(err).localize("err_hosts_locked"),
@@ -230,7 +236,7 @@ pub fn is_applied(system: &str, enabled: &str) -> bool {
 
 /// Create a unique staging file with restrictive permissions (`create_new`),
 /// avoiding predictable `/tmp` symlink or race attacks.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(super) fn write_tmp(content: &str) -> Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();

@@ -78,7 +78,7 @@ pub const TOP_BAR_HEIGHT: Pixels = px(44.);
 pub fn init(backend: Arc<dyn WorkbenchBackend>, cx: &mut App) {
     cx.set_global(WorkbenchService::new(Arc::clone(&backend)));
     cx.set_global(Settings::load(&*backend));
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     if Settings::global(cx).launch_at_login {
         crate::autostart::repair();
     }

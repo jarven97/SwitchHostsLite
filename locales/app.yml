@@ -849,6 +849,10 @@ update_manual_hint:
   zh-CN: "打开安装包后把 SwitchHosts Lite 拖入「应用程序」覆盖安装，再自行启动。"
   zh-TW: "開啟安裝檔後，將 SwitchHosts Lite 拖入「應用程式」覆蓋安裝，再自行啟動。"
   en: "Open the package, drag SwitchHosts Lite into Applications to replace the old copy, then start it yourself."
+update_manual_hint_linux:
+  zh-CN: "下载完成后请使用软件中心或终端执行 sudo apt install ./%{name} 安装更新，再重新启动应用。"
+  zh-TW: "下載完成後請使用軟體中心或終端機執行 sudo apt install ./%{name} 安裝更新，再重新啟動應用程式。"
+  en: "Install the downloaded package via your software manager or `sudo apt install ./%{name}`, then restart the app."
 update_package_gone:
   zh-CN: "安装包已被移动或删除。"
   zh-TW: "安裝檔已被移動或刪除。"
@@ -861,6 +865,10 @@ update_reveal:
   zh-CN: "在 Finder 中显示"
   zh-TW: "在 Finder 中顯示"
   en: "Show in Finder"
+update_reveal_linux:
+  zh-CN: "打开所在文件夹"
+  zh-TW: "開啟所在資料夾"
+  en: "Open Folder"
 update_folder_prompt:
   zh-CN: "保存到此"
   zh-TW: "儲存到此"

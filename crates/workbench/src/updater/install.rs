@@ -331,7 +331,7 @@ fn start_command(exe: &Path) -> Command {
     command
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(super) fn install(_: &Path, _: &Path, _: &str, _: &str, _: u64) -> Result<Command> {
     Err(LocalizedError::new("err_update_install").detail(std::env::consts::OS).into())
 }

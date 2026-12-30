@@ -116,7 +116,11 @@ impl BrowserKind {
                 &std::env::var("LOCALAPPDATA").unwrap_or_default(),
             )
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_candidates(self)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             Vec::new()
         }
@@ -133,6 +137,26 @@ impl BrowserKind {
             .next()
             .unwrap_or_else(|| PathBuf::from(self.exe_name()))
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_candidates(kind: BrowserKind) -> Vec<PathBuf> {
+    let paths: &[&str] = match kind {
+        BrowserKind::Chrome => &[
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+            "/usr/local/bin/google-chrome",
+        ],
+        BrowserKind::Edge => &[
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+            "/usr/bin/microsoft-edge-beta",
+        ],
+    };
+    paths.iter().map(PathBuf::from).collect()
 }
 
 #[cfg(any(windows, test))]
@@ -446,6 +470,15 @@ mod tests {
                 .replace('\\', "/")
                 .ends_with("Microsoft/Edge/Application/msedge.exe")
         );
+    }
+
+    #[test]
+    fn linux_candidates_cover_chrome_chromium_and_edge() {
+        let chrome = linux_candidates(BrowserKind::Chrome);
+        assert!(chrome.iter().any(|p| p == Path::new("/usr/bin/google-chrome")));
+        assert!(chrome.iter().any(|p| p == Path::new("/usr/bin/chromium")));
+        let edge = linux_candidates(BrowserKind::Edge);
+        assert!(edge.iter().any(|p| p == Path::new("/usr/bin/microsoft-edge")));
     }
 
     #[test]

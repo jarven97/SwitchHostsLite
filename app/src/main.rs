@@ -16,7 +16,7 @@ fn main() {
         updater::run_update_installer_helper();
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     let _instance = match singleton::acquire() {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
@@ -42,7 +42,7 @@ fn main() {
         gpui_kit::init(cx);
         themes::load(&*backend, cx);
         app::init(std::sync::Arc::clone(&backend), cx);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         singleton::watch(cx);
         // Started by the login item with "start in tray" on: keep the
         // window closed and, on macOS, drop the Dock tile from the start.
@@ -86,6 +86,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.), px(480.))),
             titlebar: Some(titlebar),
+            app_id: Some("switch-hosts-lite".into()),
             focus: !start_hidden,
             show: !start_hidden,
             ..TitleBar::window_options()

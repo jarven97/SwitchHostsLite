@@ -46,12 +46,12 @@ struct Job {
     phase: Phase,
     archive: PathBuf,
     /// Scratch directory holding the archive; `None` when it was saved
-    /// straight into the folder the user picked on macOS.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    /// straight into the folder the user picked on macOS/Linux.
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     work: Option<PathBuf>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     version: String,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     sha256: String,
 }
 
@@ -59,7 +59,7 @@ enum Phase {
     Downloading,
     /// Downloaded and verified, waiting for the user's install/reveal click.
     Ready,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     Installing,
     Failed(String),
 }
@@ -241,10 +241,18 @@ fn open_dialog(release: Rc<Release>, source: Source, cx: &mut App) {
                                     div()
                                         .text_sm()
                                         .text_color(success)
-                                        .child(t!("update_downloaded", name = name)),
+                                        .child(t!("update_downloaded", name = name.clone())),
                                 )
                                 .when(cfg!(target_os = "macos"), |this| {
                                     this.child(div().text_xs().text_color(muted).child(t!("update_manual_hint")))
+                                })
+                                .when(cfg!(target_os = "linux"), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(t!("update_manual_hint_linux", name = name)),
+                                    )
                                 })
                         } else {
                             v_flex().text_sm().text_color(muted).child(t!("update_package_gone"))
@@ -279,7 +287,15 @@ fn open_dialog(release: Rc<Release>, source: Source, cx: &mut App) {
                         .cursor_pointer()
                         .on_click(|_, _, cx| reveal_ready(cx))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    Button::new("update-ready")
+                        .primary()
+                        .label(t!("update_reveal_linux"))
+                        .cursor_pointer()
+                        .on_click(|_, _, cx| reveal_ready(cx))
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     Button::new("update-ready")
                         .primary()
@@ -393,8 +409,8 @@ fn fail(err: anyhow::Error, cx: &mut App) {
     notify(Notification::error(t!("update_failed", error = message)), cx);
 }
 
-/// macOS first asks where to save the package; Windows downloads straight
-/// into its scratch directory.
+/// macOS and Linux first ask where to save the package; Windows downloads
+/// straight into its scratch directory.
 fn begin_update(release: Rc<Release>, cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
@@ -408,7 +424,35 @@ fn begin_update(release: Rc<Release>, cx: &mut App) {
         })
         .detach();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let prompt = t!("update_folder_prompt").to_string();
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |cx| {
+            let dir = match picked.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(dir) => Some(dir),
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                _ => dirs::download_dir().or_else(dirs::home_dir),
+            };
+            cx.update(|cx| match dir {
+                Some(dir) => start_update(release, Some(dir), cx),
+                None => notify(
+                    Notification::error(t!("update_failed", error = "no download directory")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     start_update(release, None, cx);
 }
 
@@ -422,6 +466,13 @@ fn start_update(release: Rc<Release>, dir: Option<PathBuf>, cx: &mut App) {
     }
     let (work, archive, dest) = match dir {
         Some(dir) => {
+            if let Err(err) = fs::create_dir_all(&dir) {
+                notify(
+                    Notification::error(t!("update_failed", error = error_text(&err.into()))),
+                    cx,
+                );
+                return;
+            }
             let archive = dir.join(url_file_name(&asset.url));
             // Stage beside the target: a cancelled run must not truncate or
             // delete a same-named package the user already had there.
@@ -518,7 +569,15 @@ fn notify_ready(cx: &mut App) {
             .cursor_pointer()
             .on_click(move |_, _, cx| reveal_ready(cx))
     });
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let note = note.action(move |_, _, _| {
+        Button::new("update-reveal")
+            .primary()
+            .label(t!("update_reveal_linux"))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| reveal_ready(cx))
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let note = note.action(move |_, _, _| {
         Button::new("update-restart")
             .primary()
@@ -530,7 +589,7 @@ fn notify_ready(cx: &mut App) {
 }
 
 /// Windows: install the verified package and restart, on the user's click.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn install_ready(cx: &mut App) {
     let state = cx.default_global::<UpdateState>();
     let Some(job) = &state.job else {
@@ -572,8 +631,9 @@ fn install_ready(cx: &mut App) {
     .detach();
 }
 
-/// macOS: show the saved package in Finder; installing it is the user's job.
-#[cfg(target_os = "macos")]
+/// macOS/Linux: reveal the saved package in the file manager; installing it is
+/// the user's job.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn reveal_ready(cx: &mut App) {
     let Some(job) = &cx.default_global::<UpdateState>().job else {
         return;
@@ -586,12 +646,15 @@ fn reveal_ready(cx: &mut App) {
         forget_stale_package(cx);
         return;
     }
+    #[cfg(target_os = "macos")]
     let _ = Command::new("/usr/bin/open").arg("-R").arg(&archive).spawn();
+    #[cfg(target_os = "linux")]
+    cx.reveal_path(&archive);
 }
 
 /// Start the installed version and quit this one through the app's own quit
 /// path, which writes out pending state.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
 fn restart(mut relaunch: Command, cx: &mut App) {
     if let Err(err) = relaunch.spawn() {
         let err = LocalizedError::new("err_update_relaunch").detail(err);

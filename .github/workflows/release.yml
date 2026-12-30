@@ -1,12 +1,13 @@
 name: Release
 
 # Push a tag matching the version in Cargo.toml, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
-# Two independent platform lanes:
+# Three independent platform lanes:
 #   - macOS:   quality-macos   -> build-macos   (aarch64, x86_64)
 #   - Windows: quality-windows -> build-windows (x86_64, aarch64)
+#   - Linux:   quality-linux   -> build-linux   (x86_64, aarch64)
 # Each platform starts packaging as soon as its own tests & clippy pass (without waiting
-# for the other OS), and `release` publishes latest.json, SHA256SUMS.txt, and the GitHub
-# Release once both lanes complete.
+# for the other OSes), and `release` publishes latest.json, SHA256SUMS.txt, and the GitHub
+# Release once all lanes complete.
 on:
   push:
     tags: ["v*"]
@@ -243,9 +244,116 @@ jobs:
           path: out/*.exe
           if-no-files-found: error
 
+  quality-linux:
+    name: Tests and clippy (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libx11-xcb-dev
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustup component add clippy --toolchain "$channel"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          cache-on-failure: true
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --no-deps --locked --all-targets -- -D warnings
+
+  build-linux:
+    name: Build ${{ matrix.key }}
+    needs: [prepare, quality-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+          - key: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libx11-xcb-dev
+
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          echo "rust-toolchain.toml channel=$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: switchhostslite
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Build Linux release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package Debian .deb
+        run: |
+          scripts/package-linux-deb.sh \
+            --bin "target/${{ matrix.target }}/release/switch-hosts-lite" \
+            --target "${{ matrix.target }}" \
+            --out out
+          test -s "out/switchhost-lite_${VERSION}_linux_${{ matrix.deb_arch }}.deb"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.key }}
+          path: out/*.deb
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: [prepare, build-macos, build-windows]
+    needs: [prepare, build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -297,19 +405,20 @@ jobs:
           import hashlib, json, os, pathlib
           version = os.environ["VERSION"]
           expected = {
-              "macos-aarch64": "macos-aarch64.zip",
-              "macos-aarch64-dmg": "macos-aarch64.dmg",
-              "macos-x86_64": "macos-x86_64.zip",
-              "macos-x86_64-dmg": "macos-x86_64.dmg",
-              "windows-x86_64": "windows-x86_64-setup.exe",
-              "windows-aarch64": "windows-aarch64-setup.exe",
+              "macos-aarch64": f"SwitchHostsLite-{version}-macos-aarch64.zip",
+              "macos-aarch64-dmg": f"SwitchHostsLite-{version}-macos-aarch64.dmg",
+              "macos-x86_64": f"SwitchHostsLite-{version}-macos-x86_64.zip",
+              "macos-x86_64-dmg": f"SwitchHostsLite-{version}-macos-x86_64.dmg",
+              "windows-x86_64": f"SwitchHostsLite-{version}-windows-x86_64-setup.exe",
+              "windows-aarch64": f"SwitchHostsLite-{version}-windows-aarch64-setup.exe",
+              "linux-x86_64": f"switchhost-lite_{version}_linux_amd64.deb",
+              "linux-aarch64": f"switchhost-lite_{version}_linux_arm64.deb",
           }
           directory = pathlib.Path("dist")
           assets = json.loads((directory / "latest.json").read_text())["assets"]
           if set(assets) != set(expected):
               raise SystemExit(f"incomplete release keys: {sorted(assets)}")
-          for key, suffix in expected.items():
-              name = f"SwitchHostsLite-{version}-{suffix}"
+          for key, name in expected.items():
               path = directory / name
               if not path.is_file() or path.stat().st_size == 0:
                   raise SystemExit(f"missing or empty release asset: {name}")

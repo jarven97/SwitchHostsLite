@@ -3,7 +3,7 @@
 
 use std::io;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs::File;
 
 #[cfg(windows)]
@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 pub(crate) use windows::{CLASS, SHOW_MESSAGE, TITLE};
 
 pub struct InstanceGuard {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     _file: File,
     #[cfg(windows)]
     _handle: HANDLE,
@@ -23,15 +23,22 @@ pub fn acquire() -> io::Result<Option<InstanceGuard>> {
     {
         macos::acquire()
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux::acquire()
+    }
     #[cfg(windows)]
     {
         windows::acquire()
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn watch(cx: &mut gpui_kit::App) {
+    #[cfg(target_os = "macos")]
     macos::watch(cx);
+    #[cfg(target_os = "linux")]
+    linux::watch(cx);
 }
 
 #[cfg(target_os = "macos")]
@@ -209,6 +216,120 @@ mod macos {
                 app.update(crate::tray::show);
             })
             .detach();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::io::{self, Write as _};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use gpui_kit::App;
+
+    use super::InstanceGuard;
+
+    const LOCK_FILE: &str = "instance.lock";
+    const SOCKET_FILE: &str = "instance.sock";
+    const WAKE_ATTEMPTS: u32 = 20;
+    const WAKE_INTERVAL: Duration = Duration::from_millis(50);
+
+    fn socket_dir() -> PathBuf {
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !runtime.is_empty()
+        {
+            return PathBuf::from(runtime).join("switch-hosts-lite");
+        }
+        crate::store::data_dir()
+    }
+
+    fn socket_path() -> PathBuf {
+        socket_dir().join(SOCKET_FILE)
+    }
+
+    pub(super) fn acquire() -> io::Result<Option<InstanceGuard>> {
+        let dir = crate::store::data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let lock_path = dir.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = std::fs::remove_file(socket_path());
+                Ok(Some(InstanceGuard { _file: file }))
+            }
+            Err(TryLockError::WouldBlock) => {
+                wake_existing();
+                Ok(None)
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn wake_existing() {
+        let sock = socket_path();
+        for _ in 0..WAKE_ATTEMPTS {
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = stream.write_all(b"show\n");
+                return;
+            }
+            std::thread::sleep(WAKE_INTERVAL);
+        }
+    }
+
+    pub(super) fn watch(cx: &mut App) {
+        let sock_dir = socket_dir();
+        if std::fs::create_dir_all(&sock_dir).is_err() {
+            return;
+        }
+        let _ = std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700));
+        let sock = sock_dir.join(SOCKET_FILE);
+        let _ = std::fs::remove_file(&sock);
+        let Ok(listener) = UnixListener::bind(&sock) else {
+            return;
+        };
+        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
+        cx.spawn(async move |cx| {
+            while rx.recv().await.is_ok() {
+                cx.update(|cx| {
+                    cx.activate(true);
+                    if let Some(handle) = cx.windows().into_iter().next() {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
+                });
+            }
+        })
+        .detach();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stream.is_ok() && tx.unbounded_send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.on_app_quit(move |_| {
+            stop.store(true, Ordering::Relaxed);
+            let _ = UnixStream::connect(&sock);
+            let _ = std::fs::remove_file(&sock);
+            async {}
+        })
+        .detach();
     }
 }
 
