@@ -6428,7 +6428,7 @@ dependencies = [
 
 [[package]]
 name = "switch-hosts-lite"
-version = "0.0.6-beta.2"
+version = "0.0.6-beta.3"
 dependencies = [
  "embed-resource",
  "gpui-kit",
@@ -6437,7 +6437,7 @@ dependencies = [
 
 [[package]]
 name = "switch-hosts-workbench"
-version = "0.0.6-beta.2"
+version = "0.0.6-beta.3"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
