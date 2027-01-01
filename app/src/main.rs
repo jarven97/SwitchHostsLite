@@ -86,6 +86,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.), px(480.))),
             titlebar: Some(titlebar),
+            window_decorations: Some(WindowDecorations::Client),
             app_id: Some("switch-hosts-lite".into()),
             focus: !start_hidden,
             show: !start_hidden,
