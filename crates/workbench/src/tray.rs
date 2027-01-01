@@ -104,7 +104,7 @@ pub fn init(cx: &mut App, on_open_window: impl Fn(&mut App) + Send + Sync + 'sta
     #[cfg(windows)]
     {
         let click_tx = tx;
-        TrayIconEvent::set_event_handler(Some(Arc::new(move |event: TrayIconEvent| {
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -113,7 +113,7 @@ pub fn init(cx: &mut App, on_open_window: impl Fn(&mut App) + Send + Sync + 'sta
             {
                 let _ = click_tx.unbounded_send(TrayEvent::Activate);
             }
-        })));
+        }));
     }
     #[cfg(not(windows))]
     let _ = tx;
