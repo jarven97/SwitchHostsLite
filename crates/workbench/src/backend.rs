@@ -108,13 +108,13 @@ pub struct DesktopBackend;
 
 impl WorkbenchBackend for DesktopBackend {
     fn data_dir(&self) -> PathBuf {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             dirs::config_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("SwitchHostsLite")
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_family = "wasm")]
         {
             PathBuf::from(".")
         }
@@ -153,24 +153,24 @@ impl WorkbenchBackend for DesktopBackend {
     }
 
     fn system_locale(&self) -> Option<String> {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             sys_locale::get_locale()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_family = "wasm")]
         {
             None
         }
     }
 
     fn default_export_dir(&self) -> PathBuf {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             dirs::document_dir()
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(|| PathBuf::from("."))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_family = "wasm")]
         {
             PathBuf::from(".")
         }

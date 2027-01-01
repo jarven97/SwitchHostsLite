@@ -11,19 +11,7 @@ use super::ui_helpers::display_title;
 use super::{ProfileMetrics, RUNNING_POLL, Selection, SwitchHostsApp};
 use crate::browser::{self, BrowserProfile};
 use crate::i18n::error_text;
-#[cfg(any(target_os = "macos", windows))]
-use crate::tray;
 use crate::tile;
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn tray_is_hidden(_cx: &App) -> bool {
-    false
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn tray_is_hidden(cx: &App) -> bool {
-    tray::is_hidden(cx)
-}
 
 /// Probe which profiles have a browser open. Runs off the render path.
 fn probe_running(profiles: Vec<BrowserProfile>, data_dir: std::path::PathBuf) -> HashSet<String> {
@@ -159,7 +147,7 @@ impl SwitchHostsApp {
     /// Keep probing while the visible, active browser view is open, so quitting
     /// a browser outside the app shows up without switching windows first.
     pub(super) fn start_running_poll(&mut self, cx: &mut Context<Self>) {
-        if !self.in_browser_view() || !self.window_active || tray_is_hidden(cx) {
+        if !self.in_browser_view() || !self.window_active {
             return;
         }
         self.refresh_running(cx);
@@ -168,22 +156,18 @@ impl SwitchHostsApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(RUNNING_POLL).await;
-                let Ok((active, profiles, data_dir)) = cx.update(|cx| {
-                    let hidden = tray_is_hidden(cx);
-                    this.update(cx, |this, _| {
-                        let active = this.in_browser_view()
-                            && this.window_active
-                            && this.running_generation == generation
-                            && !hidden;
-                        // Superseded loops only exit; starting a poll owns the generation.
-                        let profiles = if active {
-                            this.store.profiles.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        let data_dir = this.backend.data_dir().to_path_buf();
-                        (active, profiles, data_dir)
-                    })
+                let Ok((active, profiles, data_dir)) = this.update(cx, |this, _| {
+                    let active = this.in_browser_view()
+                        && this.window_active
+                        && this.running_generation == generation;
+                    // Superseded loops only exit; starting a poll owns the generation.
+                    let profiles = if active {
+                        this.store.profiles.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let data_dir = this.backend.data_dir().to_path_buf();
+                    (active, profiles, data_dir)
                 }) else {
                     break;
                 };
@@ -200,8 +184,7 @@ impl SwitchHostsApp {
                 let Ok(still_active) = this.update(cx, |this, cx| {
                     let active = this.in_browser_view()
                         && this.window_active
-                        && this.running_generation == generation
-                        && !tray_is_hidden(cx);
+                        && this.running_generation == generation;
                     if active && this.profile_procs != procs {
                         this.profile_procs = procs;
                         cx.notify();

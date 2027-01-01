@@ -14,13 +14,13 @@ pub mod panels;
 pub mod platform;
 pub mod remote;
 pub mod settings;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(not(target_family = "wasm"))]
 pub mod singleton;
 pub mod store;
 pub mod switchhosts;
 pub mod themes;
 pub mod tile;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(not(target_family = "wasm"))]
 pub mod tray;
 pub mod updater;
 #[cfg(windows)]
@@ -67,7 +67,7 @@ impl AppAssets {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(target_family = "wasm"))]
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some(bytes) = Self::load_extra(path)? {
@@ -90,7 +90,6 @@ impl AssetSource for AppAssets {
 /// `gpui_kit::init(cx)`.
 pub fn init_workbench(backend: std::sync::Arc<dyn backend::WorkbenchBackend>, cx: &mut App) {
     cx.set_global(backend::WorkbenchService::new(std::sync::Arc::clone(&backend)));
-    themes::load(&*backend, cx);
     cx.set_global(settings::Settings::load(&*backend));
     app::bind_keys(cx);
 }

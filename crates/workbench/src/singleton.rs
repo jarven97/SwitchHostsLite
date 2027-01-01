@@ -8,8 +8,6 @@ use std::fs::File;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::HANDLE;
-#[cfg(windows)]
-pub(crate) use windows::{CLASS, SHOW_MESSAGE, TITLE};
 
 pub struct InstanceGuard {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -33,12 +31,13 @@ pub fn acquire() -> io::Result<Option<InstanceGuard>> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn watch(cx: &mut gpui_kit::App) {
     #[cfg(target_os = "macos")]
     macos::watch(cx);
     #[cfg(target_os = "linux")]
     linux::watch(cx);
+    #[cfg(windows)]
+    windows::watch(cx);
 }
 
 #[cfg(target_os = "macos")]
@@ -304,12 +303,7 @@ mod linux {
         let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
         cx.spawn(async move |cx| {
             while rx.recv().await.is_ok() {
-                cx.update(|cx| {
-                    cx.activate(true);
-                    if let Some(handle) = cx.windows().into_iter().next() {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    }
-                });
+                cx.update(crate::tray::show);
             }
         })
         .detach();
@@ -335,27 +329,47 @@ mod linux {
 
 #[cfg(windows)]
 mod windows {
+    use std::cell::RefCell;
     use std::io;
     use std::ptr;
     use std::time::{Duration, Instant};
 
+    use gpui_kit::{App, AsyncApp, ForegroundExecutor};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SetLastError,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, SetLastError,
+        WPARAM,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, HWND_MESSAGE, PostMessageW, RegisterWindowMessageW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, HWND_MESSAGE,
+        PostMessageW, RegisterClassW, RegisterWindowMessageW, WNDCLASSW,
     };
 
     use super::InstanceGuard;
     use crate::windows::wide;
 
     const MUTEX: &str = "Local\\SwitchHostsLite.Instance";
-    pub(crate) const CLASS: &str = "SwitchHostsLiteTray";
-    pub(crate) const TITLE: &str = "SwitchHosts Lite Tray";
-    pub(crate) const SHOW_MESSAGE: &str = "SwitchHostsLite_Show";
+    const CLASS: &str = "SwitchHostsLiteTray";
+    const TITLE: &str = "SwitchHosts Lite Tray";
+    const SHOW_MESSAGE: &str = "SwitchHostsLite_Show";
+    /// The installer posts this to ask a running instance to quit gracefully.
+    /// Keep the name in sync with scripts/windows/installer.nsi.
+    const QUIT_MESSAGE: &str = "SwitchHostsLite_Quit";
     const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
     const WAKE_INTERVAL: Duration = Duration::from_millis(50);
+
+    struct WatchState {
+        app: AsyncApp,
+        executor: ForegroundExecutor,
+        show_msg: u32,
+        quit_msg: u32,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<WatchState>> = const { RefCell::new(None) };
+        static IPC_HWND: RefCell<HWND> = const { RefCell::new(ptr::null_mut()) };
+    }
 
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
@@ -409,5 +423,93 @@ mod windows {
             }
             std::thread::sleep(WAKE_INTERVAL);
         }
+    }
+
+    pub(super) fn watch(cx: &mut App) {
+        let class = wide(CLASS);
+        let title = wide(TITLE);
+        // SAFETY: every wide string outlives the calls and WNDCLASSW is zeroed
+        // before setting its fields.
+        unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let show_msg = RegisterWindowMessageW(wide(SHOW_MESSAGE).as_ptr());
+            let quit_msg = RegisterWindowMessageW(wide(QUIT_MESSAGE).as_ptr());
+            STATE.with(|s| {
+                *s.borrow_mut() = Some(WatchState {
+                    app: cx.to_async(),
+                    executor: cx.foreground_executor().clone(),
+                    show_msg,
+                    quit_msg,
+                });
+            });
+            IPC_HWND.with(|h| *h.borrow_mut() = hwnd);
+        }
+        cx.on_app_quit(|_| {
+            STATE.with(|s| *s.borrow_mut() = None);
+            IPC_HWND.with(|h| {
+                let hwnd = h.replace(ptr::null_mut());
+                if !hwnd.is_null() {
+                    // SAFETY: `hwnd` was created on this thread in `watch`.
+                    unsafe { DestroyWindow(hwnd) };
+                }
+            });
+            async {}
+        })
+        .detach();
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let dispatch = STATE.with(|s| {
+            let state = s.borrow();
+            let state = state.as_ref()?;
+            if msg != 0 && msg == state.show_msg {
+                return Some((true, state.app.clone(), state.executor.clone()));
+            }
+            if msg != 0 && msg == state.quit_msg {
+                return Some((false, state.app.clone(), state.executor.clone()));
+            }
+            None
+        });
+        if let Some((is_show, app, executor)) = dispatch {
+            executor
+                .spawn(async move {
+                    if is_show {
+                        app.update(crate::tray::show);
+                    } else {
+                        app.update(|cx| cx.quit());
+                    }
+                })
+                .detach();
+            return 0;
+        }
+        // SAFETY: unhandled messages go to the default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }

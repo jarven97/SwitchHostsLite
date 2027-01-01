@@ -9,11 +9,14 @@ use std::{
 };
 
 use gpui_kit::component::{ThemeConfig, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, SharedString};
+use gpui_kit::{App, Global, SharedString};
 
 use crate::backend::WorkbenchBackend;
 
 const MAX_THEME_BYTES: u64 = 2 * 1024 * 1024;
+
+struct CatalogLoaded;
+impl Global for CatalogLoaded {}
 
 macro_rules! bundled {
     ($($file:literal),* $(,)?) => {
@@ -50,9 +53,57 @@ pub fn user_dir(backend: &dyn WorkbenchBackend) -> PathBuf {
     backend.data_dir().join("themes")
 }
 
-/// Register the user's and the bundled themes. A file that does not parse is
-/// skipped.
+/// Bundled theme files whose raw JSON mentions at least one of `names`.
+fn matching_bundled<'a>(
+    names: &'a [&'a str],
+) -> impl Iterator<Item = &'static (&'static str, &'static str)> + use<'a> {
+    BUNDLED
+        .iter()
+        .filter(move |(_, content)| names.iter().any(|name| content.contains(name)))
+}
+
+/// Load only the themes named in `needed` that are not yet registered.
+/// Avoids parsing all 21 bundled theme files on startup when using defaults
+/// or a single custom theme.
+pub fn load_needed(backend: &dyn WorkbenchBackend, needed: &[&str], cx: &mut App) {
+    if needed.is_empty() || cx.try_global::<CatalogLoaded>().is_some() {
+        return;
+    }
+    let missing: Vec<&str> = {
+        let themes = ThemeRegistry::global(cx).themes();
+        needed
+            .iter()
+            .copied()
+            .filter(|name| !themes.contains_key(*name))
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let user = backend.list_user_theme_files(&user_dir(backend));
+    let registry = ThemeRegistry::global_mut(cx);
+    // User themes go first so they can override bundled themes of the same name.
+    for (path, content) in &user {
+        if let Err(err) = registry.load_themes_from_str(content) {
+            eprintln!("skipped theme file {}: {err:#}", path.display());
+        }
+    }
+    for (file, content) in matching_bundled(&missing) {
+        if missing.iter().all(|name| registry.themes().contains_key(*name)) {
+            break;
+        }
+        if let Err(err) = registry.load_themes_from_str(content) {
+            eprintln!("skipped bundled theme {file}: {err:#}");
+        }
+    }
+}
+
+/// Register all user and bundled themes (idempotent per `App`).
+/// Called lazily when opening the Preferences theme picker.
 pub fn load(backend: &dyn WorkbenchBackend, cx: &mut App) {
+    if cx.try_global::<CatalogLoaded>().is_some() {
+        return;
+    }
     let user = backend.list_user_theme_files(&user_dir(backend));
     let registry = ThemeRegistry::global_mut(cx);
     // The registry keeps the first theme of a name, so user themes go first
@@ -67,6 +118,7 @@ pub fn load(backend: &dyn WorkbenchBackend, cx: &mut App) {
             eprintln!("skipped bundled theme {file}: {err:#}");
         }
     }
+    cx.set_global(CatalogLoaded);
 }
 
 /// Read `*.json` theme files directly from the local filesystem directory.
@@ -197,5 +249,14 @@ mod tests {
             .collect();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(files, ["a.JSON", "b.json"]);
+    }
+
+    #[test]
+    fn matching_bundled_narrows_to_requested_theme_files() {
+        let matched: Vec<&str> = matching_bundled(&["Catppuccin Mocha"])
+            .map(|(file, _)| *file)
+            .collect();
+        assert_eq!(matched, ["catppuccin.json"]);
+        assert_eq!(matching_bundled(&[]).count(), 0);
     }
 }

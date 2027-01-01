@@ -13,7 +13,7 @@ use std::{
     io,
     path::Path,
 };
-#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+#[cfg(not(target_family = "wasm"))]
 use std::{
     fs::OpenOptions,
     io::Write as _,
@@ -236,7 +236,7 @@ pub fn is_applied(system: &str, enabled: &str) -> bool {
 
 /// Create a unique staging file with restrictive permissions (`create_new`),
 /// avoiding predictable `/tmp` symlink or race attacks.
-#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn write_tmp(content: &str) -> Result<PathBuf> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();

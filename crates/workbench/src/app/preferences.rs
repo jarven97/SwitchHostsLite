@@ -1,6 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(not(target_family = "wasm"))]
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Theme, ThemeMode, ThemeRegistry,
@@ -20,13 +20,13 @@ use rust_i18n::t;
 
 use super::ui_helpers::form_section;
 use super::{SwitchHostsApp, TOP_BAR_HEIGHT};
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(not(target_family = "wasm"))]
 use crate::autostart;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(not(target_family = "wasm"))]
 use gpui_kit::component::notification::Notification;
 use crate::backend::WorkbenchService;
 use crate::i18n::Lang;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(not(target_family = "wasm"))]
 use crate::i18n::error_text;
 use crate::settings::{LanguagePref, Settings, ThemePref};
 use crate::{highlight, themes};
@@ -60,6 +60,8 @@ impl HostOptions {
             on_locale_change(locale, cx);
         } else {
             apply_locale_direct(locale);
+            #[cfg(not(target_family = "wasm"))]
+            crate::tray::refresh(cx);
         }
         cx.refresh_windows();
     }
@@ -112,12 +114,29 @@ pub fn apply_theme(appearance: WindowAppearance, cx: &mut App) {
 /// Applies SwitchHostsLite's configured theme directly to the active GPUI global `Theme`.
 /// Embedded hosts invoke this inside a theme-capture scope to build an isolated snapshot.
 pub fn apply_theme_direct(appearance: WindowAppearance, cx: &mut App) {
-    let settings = Settings::global(cx);
-    let mode = settings.theme.mode(appearance);
+    let (mode, light_name, dark_name) = {
+        let settings = Settings::global(cx);
+        (
+            settings.theme.mode(appearance),
+            settings.light_theme.clone(),
+            settings.dark_theme.clone(),
+        )
+    };
+    let mut needed = Vec::with_capacity(2);
+    if let Some(name) = light_name.as_deref() {
+        needed.push(name);
+    }
+    if let Some(name) = dark_name.as_deref() {
+        needed.push(name);
+    }
+    if !needed.is_empty() {
+        let backend = WorkbenchService::from_app(cx);
+        themes::load_needed(&*backend, &needed, cx);
+    }
     let registry = ThemeRegistry::global(cx);
     let themes = registry.themes();
-    let light = themes::pick(themes, settings.light_theme.as_deref(), ThemeMode::Light, registry.default_light_theme());
-    let dark = themes::pick(themes, settings.dark_theme.as_deref(), ThemeMode::Dark, registry.default_dark_theme());
+    let light = themes::pick(themes, light_name.as_deref(), ThemeMode::Light, registry.default_light_theme());
+    let dark = themes::pick(themes, dark_name.as_deref(), ThemeMode::Dark, registry.default_dark_theme());
 
     let current = cx.theme();
     if current.mode != mode || !Rc::ptr_eq(&current.light_theme, &light) || !Rc::ptr_eq(&current.dark_theme, &dark) {
@@ -254,6 +273,7 @@ impl SwitchHostsApp {
     }
 
     pub(super) fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        themes::load(&*self.backend, cx);
         let view = cx.entity();
         let (light_select, light_sub) = Self::color_theme_select(ThemeMode::Light, window, cx);
         let (dark_select, dark_sub) = Self::color_theme_select(ThemeMode::Dark, window, cx);
@@ -330,9 +350,9 @@ impl SwitchHostsApp {
                         Settings::update(cx, |s| s.check_updates = checked);
                     });
 
-                #[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(unused_mut))]
+                #[cfg_attr(target_family = "wasm", allow(unused_mut))]
                 let mut general = v_flex().gap_3().child(multi_select).child(check_updates);
-                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                #[cfg(not(target_family = "wasm"))]
                 {
                     general = general.child(
                         Checkbox::new("pref-launch-at-login")
@@ -353,19 +373,16 @@ impl SwitchHostsApp {
                                 cx.refresh_windows();
                             }),
                     );
-                    #[cfg(any(target_os = "macos", windows))]
-                    {
-                        let start_in_tray = Checkbox::new("pref-start-in-tray")
-                            .label(SharedString::from(t!("start_in_tray")))
-                            .checked(settings.start_in_tray)
-                            .disabled(!settings.launch_at_login)
-                            .when(settings.launch_at_login, |this| this.cursor_pointer())
-                            .on_click(|checked: &bool, _, cx| {
-                                let checked = *checked;
-                                Settings::update(cx, |s| s.start_in_tray = checked);
-                            });
-                        general = general.child(start_in_tray);
-                    }
+                    let start_in_tray = Checkbox::new("pref-start-in-tray")
+                        .label(SharedString::from(t!("start_in_tray")))
+                        .checked(settings.start_in_tray)
+                        .disabled(!settings.launch_at_login)
+                        .when(settings.launch_at_login, |this| this.cursor_pointer())
+                        .on_click(|checked: &bool, _, cx| {
+                            let checked = *checked;
+                            Settings::update(cx, |s| s.start_in_tray = checked);
+                        });
+                    general = general.child(start_in_tray);
                 }
 
                 let fg = cx.theme().foreground;

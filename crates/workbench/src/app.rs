@@ -20,8 +20,6 @@ use crate::backend::{WorkbenchBackend, WorkbenchService};
 use crate::browser::{self, BrowserProfile};
 use crate::settings::{Settings, ThemePref};
 use crate::store::{History, Item, ItemKind, Store, StoreWriteGate, TrashItem};
-#[cfg(any(target_os = "macos", windows))]
-use crate::tray;
 use crate::{editor_ops, highlight, hosts, panels, store};
 
 mod backup;
@@ -78,7 +76,7 @@ pub const TOP_BAR_HEIGHT: Pixels = px(44.);
 pub fn init(backend: Arc<dyn WorkbenchBackend>, cx: &mut App) {
     cx.set_global(WorkbenchService::new(Arc::clone(&backend)));
     cx.set_global(Settings::load(&*backend));
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[cfg(not(target_family = "wasm"))]
     if Settings::global(cx).launch_at_login {
         crate::autostart::repair();
     }
@@ -259,8 +257,7 @@ impl SwitchHostsApp {
             host_options.apply_theme(window.appearance(), cx);
         }
 
-        #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _editor, event, window, cx| {
                 if let InputEvent::Change = event
                     && let Some(item) = this.selected_item()
@@ -301,15 +298,6 @@ impl SwitchHostsApp {
                 async {}
             }),
         ];
-
-        #[cfg(any(target_os = "macos", windows))]
-        subscriptions.push(cx.observe_global::<tray::HiddenState>(|this, cx| {
-            if tray::is_hidden(cx) {
-                this.running_generation += 1;
-            } else {
-                this.start_running_poll(cx);
-            }
-        }));
         let settings = Settings::global(cx);
         let window_active = window.is_window_active();
 
@@ -608,7 +596,7 @@ impl SwitchHostsApp {
         self.spawn_save(cx);
     }
 
-    fn flush_save(&mut self, cx: &App) {
+    pub fn flush_save(&mut self, cx: &App) {
         self.sync_editor(cx);
         for id in self.dirty_tiles.drain() {
             crate::tile::remove(&id);
