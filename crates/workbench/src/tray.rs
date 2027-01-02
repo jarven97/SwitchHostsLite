@@ -1,15 +1,13 @@
-//! Cross-platform system tray icon powered by `tray-icon`.
+//! Cross-platform system tray host and minimal native event loop for the
+//! lightweight tray daemon process.
 //!
-//! Closing the main window destroys it to release GPU and UI memory while the
-//! process stays resident in the tray (and on macOS drops its Dock tile).
-//! Reopening from the tray, Dock, or a second-instance wake recreates the main
-//! window via the registered opener callback.
+//! The daemon never initializes GPUI or any GPU context; it only runs a
+//! platform-native loop to serve `tray-icon` menus and single-instance wake
+//! signals while spawning `--ui` on demand.
 
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use futures_channel::mpsc;
-use gpui_kit::{App, Global};
 use rust_i18n::t;
 #[cfg(windows)]
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -29,7 +27,7 @@ const ICON_BYTES: &[u8] = include_bytes!("../../../assets/tray-template.png");
 const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icon.png");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrayCommand {
+pub enum TrayCommand {
     Show,
     Quit,
 }
@@ -52,163 +50,52 @@ impl TrayCommand {
     }
 }
 
-enum TrayEvent {
-    Menu(String),
-    #[cfg(windows)]
-    Activate,
-}
-
-enum TrayState {
-    Pending,
-    Ready {
-        _icon: TrayIcon,
-        items: Vec<(TrayCommand, MenuItem)>,
-    },
-    Unavailable,
-}
-
-struct TrayService {
-    state: TrayState,
-}
-
-impl Global for TrayService {}
-
-type OpenWindowCallback = dyn Fn(&mut App) + Send + Sync;
-struct OpenWindowHandler(Arc<OpenWindowCallback>);
-
-impl Global for OpenWindowHandler {}
-
 pub fn initially_hidden(launched_from_login: bool, start_in_tray: bool) -> bool {
     launched_from_login && start_in_tray
 }
 
-/// Whether the process should remain resident when the last window closes.
-pub fn is_available(cx: &App) -> bool {
-    cx.try_global::<TrayService>()
-        .is_some_and(|service| !matches!(service.state, TrayState::Unavailable))
+/// Active native system tray icon and localized menu items.
+pub struct TrayHost {
+    _icon: TrayIcon,
+    items: Vec<(TrayCommand, MenuItem)>,
 }
 
-/// Register the window opener and native tray callbacks, decode the tray icon
-/// on a background thread, and attach the `TrayIcon` on the GPUI main thread.
-pub fn init(cx: &mut App, on_open_window: impl Fn(&mut App) + Send + Sync + 'static) {
-    cx.set_global(OpenWindowHandler(Arc::new(on_open_window)));
-    cx.set_global(TrayService {
-        state: TrayState::Pending,
-    });
-
-    let (tx, mut rx) = mpsc::unbounded::<TrayEvent>();
-    let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        let _ = menu_tx.unbounded_send(TrayEvent::Menu(event.id.as_ref().to_owned()));
-    })));
-    #[cfg(windows)]
-    {
-        let click_tx = tx;
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = click_tx.unbounded_send(TrayEvent::Activate);
+impl TrayHost {
+    /// Register tray event handlers, decode the embedded icon, and attach the
+    /// status icon on the current (main) thread.
+    pub fn new(on_command: impl Fn(TrayCommand) + Send + Sync + 'static) -> Result<Self> {
+        let on_command: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(on_command);
+        let menu_cb = Arc::clone(&on_command);
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some(command) = TrayCommand::from_id(event.id.as_ref()) {
+                menu_cb(command);
             }
-        }));
-    }
-    #[cfg(not(windows))]
-    let _ = tx;
-
-    cx.spawn(async move |cx| {
-        while let Ok(event) = rx.recv().await {
-            cx.update(|cx| dispatch(event, cx));
-        }
-    })
-    .detach();
-
-    let bg = cx.background_executor().clone();
-    cx.spawn(async move |cx| {
-        let decoded = bg.spawn(async { decode_tray_icon_rgba(ICON_BYTES) }).await;
-        cx.update(|cx| match decoded.and_then(attach) {
-            Ok((icon, items)) => {
-                cx.set_global(TrayService {
-                    state: TrayState::Ready { _icon: icon, items },
-                });
-            }
-            Err(err) => {
-                eprintln!("tray icon unavailable: {err:#}");
-                cx.set_global(TrayService {
-                    state: TrayState::Unavailable,
-                });
-                // If started in tray without a window and no tray host is
-                // available, open the window so the app is not stranded headless.
-                if cx.windows().is_empty() {
-                    show(cx);
+        })));
+        #[cfg(windows)]
+        {
+            let click_cb = on_command;
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    click_cb(TrayCommand::Show);
                 }
-            }
-        });
-    })
-    .detach();
-}
+            }));
+        }
 
-/// Re-label the tray menu items after a language change.
-pub fn refresh(cx: &App) {
-    let Some(service) = cx.try_global::<TrayService>() else {
-        return;
-    };
-    if let TrayState::Ready { items, .. } = &service.state {
-        for (command, item) in items {
+        let decoded = decode_tray_icon_rgba(ICON_BYTES)?;
+        let (icon, items) = attach(decoded)?;
+        Ok(Self { _icon: icon, items })
+    }
+
+    /// Re-label the tray menu items after a language change.
+    pub fn refresh(&self) {
+        for (command, item) in &self.items {
             item.set_text(command.label());
         }
-    }
-}
-
-/// Show the existing main window, or recreate it if it was closed to the tray.
-pub fn show(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    enter_regular();
-
-    if let Some(handle) = cx.windows().into_iter().next() {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
-        cx.activate(true);
-        return;
-    }
-
-    if let Some(handler) = cx
-        .try_global::<OpenWindowHandler>()
-        .map(|handler| Arc::clone(&handler.0))
-    {
-        handler(cx);
-    }
-    cx.activate(true);
-}
-
-/// Drop the Dock tile while no window is open, leaving the app in the menu bar only.
-#[cfg(target_os = "macos")]
-pub fn enter_accessory() {
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        objc2_app_kit::NSApplication::sharedApplication(mtm)
-            .setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn enter_regular() {
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Regular);
-        app.unhide(None);
-    }
-}
-
-fn dispatch(event: TrayEvent, cx: &mut App) {
-    match event {
-        TrayEvent::Menu(id) => match TrayCommand::from_id(&id) {
-            Some(TrayCommand::Show) => show(cx),
-            Some(TrayCommand::Quit) => cx.quit(),
-            None => {}
-        },
-        #[cfg(windows)]
-        TrayEvent::Activate => show(cx),
     }
 }
 
@@ -246,6 +133,488 @@ fn decode_tray_icon_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
             .to_rgba8()
     };
     Ok((rgba.into_raw(), ICON_SIZE, ICON_SIZE))
+}
+
+enum LoopMsg<E> {
+    User(E),
+    Quit,
+}
+
+/// Thread-safe handle for waking the daemon's main event loop.
+pub struct EventLoopProxy<E: Send + 'static> {
+    inner: event_loop::ProxyInner<E>,
+}
+
+impl<E: Send + 'static> Clone for EventLoopProxy<E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<E: Send + 'static> EventLoopProxy<E> {
+    pub fn send(&self, event: E) {
+        self.inner.send(LoopMsg::User(event));
+    }
+
+    pub fn quit(&self) {
+        self.inner.send(LoopMsg::Quit);
+    }
+}
+
+/// Runs a minimal native event loop on the main thread until
+/// [`EventLoopProxy::quit`] is called.
+///
+/// `setup` runs on the main thread once the loop is initialized, so callers can
+/// attach `TrayHost` and `singleton::watch` on the main thread. `on_reopen` is
+/// invoked on macOS when the user clicks the `.app` bundle again in Finder or
+/// Spotlight while the daemon is resident in the menu bar.
+pub fn run_event_loop<E, S>(
+    on_reopen: impl Fn(&EventLoopProxy<E>) + Send + Sync + 'static,
+    setup: impl FnOnce(EventLoopProxy<E>) -> S,
+    handler: impl FnMut(&mut S, E, &EventLoopProxy<E>),
+) where
+    E: Send + 'static,
+{
+    event_loop::run(on_reopen, setup, handler);
+}
+
+#[cfg(target_os = "macos")]
+mod event_loop {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::mpsc;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent,
+        NSEventModifierFlags, NSEventType,
+    };
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint};
+
+    use super::{EventLoopProxy, LoopMsg};
+
+    type CFRunLoopRef = *const c_void;
+    type CFRunLoopSourceRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFIndex = isize;
+
+    #[repr(C)]
+    struct CFRunLoopSourceContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: CFStringRef;
+        fn CFRunLoopGetMain() -> CFRunLoopRef;
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: CFIndex,
+            context: *mut CFRunLoopSourceContext,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
+        fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+        fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub(super) struct ProxyInner<E: Send + 'static> {
+        tx: mpsc::Sender<LoopMsg<E>>,
+        run_loop: usize,
+        source: usize,
+    }
+
+    impl<E: Send + 'static> Clone for ProxyInner<E> {
+        fn clone(&self) -> Self {
+            Self {
+                tx: self.tx.clone(),
+                run_loop: self.run_loop,
+                source: self.source,
+            }
+        }
+    }
+
+    impl<E: Send + 'static> ProxyInner<E> {
+        pub(super) fn send(&self, msg: LoopMsg<E>) {
+            let _ = self.tx.send(msg);
+            // SAFETY: `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are
+            // thread-safe and valid while the run loop owns `source`.
+            unsafe {
+                CFRunLoopSourceSignal(self.source as CFRunLoopSourceRef);
+                CFRunLoopWakeUp(self.run_loop as CFRunLoopRef);
+            }
+        }
+    }
+
+    struct DelegateIvars {
+        on_reopen: Box<dyn Fn()>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = DelegateIvars]
+        struct DaemonAppDelegate;
+
+        unsafe impl NSObjectProtocol for DaemonAppDelegate {}
+
+        unsafe impl NSApplicationDelegate for DaemonAppDelegate {
+            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+            fn application_should_handle_reopen(
+                &self,
+                _sender: &NSApplication,
+                _has_visible_windows: bool,
+            ) -> bool {
+                (self.ivars().on_reopen)();
+                false
+            }
+        }
+    );
+
+    impl DaemonAppDelegate {
+        fn new(mtm: MainThreadMarker, on_reopen: Box<dyn Fn()>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(DelegateIvars { on_reopen });
+            // SAFETY: `NSObject`'s `init` initializes the superclass cleanly.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct DispatchContext<E: Send + 'static, S, H> {
+        rx: mpsc::Receiver<LoopMsg<E>>,
+        proxy: EventLoopProxy<E>,
+        state: RefCell<S>,
+        handler: RefCell<H>,
+    }
+
+    unsafe extern "C" fn perform_events<E, S, H>(info: *mut c_void)
+    where
+        E: Send + 'static,
+        H: FnMut(&mut S, E, &EventLoopProxy<E>),
+    {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: `info` points to `DispatchContext` pinned on the stack of `run`
+        // for the entire lifetime of the run loop source.
+        let ctx = unsafe { &*(info as *const DispatchContext<E, S, H>) };
+        while let Ok(msg) = ctx.rx.try_recv() {
+            match msg {
+                LoopMsg::User(event) => {
+                    let mut state = ctx.state.borrow_mut();
+                    let mut handler = ctx.handler.borrow_mut();
+                    handler(&mut state, event, &ctx.proxy);
+                }
+                LoopMsg::Quit => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let app = NSApplication::sharedApplication(mtm);
+                        app.stop(None);
+                        // `NSApplication::stop:` only takes effect after the next
+                        // event is dequeued, so post a no-op application event.
+                        if let Some(dummy) =
+                            NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                                NSEventType::ApplicationDefined,
+                                NSPoint::new(0.0, 0.0),
+                                NSEventModifierFlags::empty(),
+                                0.0,
+                                0,
+                                None,
+                                0,
+                                0,
+                                0,
+                            )
+                        {
+                            app.postEvent_atStart(&dummy, true);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn run<E, S, H>(
+        on_reopen: impl Fn(&EventLoopProxy<E>) + Send + Sync + 'static,
+        setup: impl FnOnce(EventLoopProxy<E>) -> S,
+        handler: H,
+    ) where
+        E: Send + 'static,
+        H: FnMut(&mut S, E, &EventLoopProxy<E>),
+    {
+        let mtm = MainThreadMarker::new().expect("daemon event loop must run on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let (tx, rx) = mpsc::channel::<LoopMsg<E>>();
+        // SAFETY: `CFRunLoopGetMain()` returns the process's main run loop.
+        let main_rl = unsafe { CFRunLoopGetMain() };
+
+        let slot: *mut RefCell<Option<DispatchContext<E, S, H>>> =
+            Box::into_raw(Box::new(RefCell::new(None)));
+
+        unsafe extern "C" fn perform_from_slot<E, S, H>(info: *mut c_void)
+        where
+            E: Send + 'static,
+            H: FnMut(&mut S, E, &EventLoopProxy<E>),
+        {
+            if info.is_null() {
+                return;
+            }
+            // SAFETY: `slot` stays alive until after `CFRunLoopRemoveSource`
+            // and `CFRunLoopSourceInvalidate` below.
+            let cell = unsafe { &*(info as *const RefCell<Option<DispatchContext<E, S, H>>>) };
+            let borrow = cell.borrow();
+            if let Some(ctx) = borrow.as_ref() {
+                unsafe {
+                    perform_events::<E, S, H>(
+                        (ctx as *const DispatchContext<E, S, H>) as *mut c_void,
+                    )
+                };
+            }
+        }
+
+        let mut source_ctx = CFRunLoopSourceContext {
+            version: 0,
+            info: slot.cast(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform_from_slot::<E, S, H>),
+        };
+
+        // SAFETY: `source_ctx` is initialized for version 0 and `main_rl` is valid.
+        let source = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut source_ctx) };
+        assert!(!source.is_null(), "failed to create CFRunLoopSource");
+        unsafe {
+            CFRunLoopAddSource(main_rl, source, kCFRunLoopCommonModes);
+        }
+
+        let proxy = EventLoopProxy {
+            inner: ProxyInner {
+                tx,
+                run_loop: main_rl as usize,
+                source: source as usize,
+            },
+        };
+
+        let reopen_proxy = proxy.clone();
+        let delegate = DaemonAppDelegate::new(
+            mtm,
+            Box::new(move || {
+                on_reopen(&reopen_proxy);
+            }),
+        );
+        app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        let state = setup(proxy.clone());
+        // SAFETY: `slot` is valid and unaliased before `app.run()` starts.
+        unsafe {
+            *(*slot).borrow_mut() = Some(DispatchContext {
+                rx,
+                proxy,
+                state: RefCell::new(state),
+                handler: RefCell::new(handler),
+            });
+            // Signal once in case `setup` queued initial events (e.g. `Show`).
+            CFRunLoopSourceSignal(source);
+            CFRunLoopWakeUp(main_rl);
+        }
+
+        app.run();
+
+        app.setDelegate(None);
+        // SAFETY: remove and invalidate the source before freeing `slot`.
+        unsafe {
+            CFRunLoopRemoveSource(main_rl, source, kCFRunLoopCommonModes);
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+            drop(Box::from_raw(slot));
+        }
+    }
+}
+
+#[cfg(windows)]
+mod event_loop {
+    use std::ptr;
+    use std::sync::mpsc;
+
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, MSG, PostMessageW, RegisterClassW, TranslateMessage, WM_APP, WNDCLASSW,
+    };
+
+    use super::{EventLoopProxy, LoopMsg};
+    use crate::windows::wide;
+
+    const CLASS: &str = "SwitchHostsLiteDaemonLoop";
+    const WM_WAKE: u32 = WM_APP + 1;
+
+    pub(super) struct ProxyInner<E: Send + 'static> {
+        tx: mpsc::Sender<LoopMsg<E>>,
+        hwnd: isize,
+    }
+
+    impl<E: Send + 'static> Clone for ProxyInner<E> {
+        fn clone(&self) -> Self {
+            Self {
+                tx: self.tx.clone(),
+                hwnd: self.hwnd,
+            }
+        }
+    }
+
+    impl<E: Send + 'static> ProxyInner<E> {
+        pub(super) fn send(&self, msg: LoopMsg<E>) {
+            let _ = self.tx.send(msg);
+            if self.hwnd != 0 {
+                // SAFETY: `PostMessageW` is thread-safe and ignores stale HWNDs.
+                unsafe {
+                    PostMessageW(self.hwnd as HWND, WM_WAKE, 0, 0);
+                }
+            }
+        }
+    }
+
+    struct LoopWindowGuard(HWND);
+
+    impl Drop for LoopWindowGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: created on this thread in `run`.
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn run<E, S>(
+        _on_reopen: impl Fn(&EventLoopProxy<E>) + Send + Sync + 'static,
+        setup: impl FnOnce(EventLoopProxy<E>) -> S,
+        mut handler: impl FnMut(&mut S, E, &EventLoopProxy<E>),
+    ) where
+        E: Send + 'static,
+    {
+        let class = wide(CLASS);
+        // SAFETY: wide string outlives the calls and `WNDCLASSW` is zeroed.
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            )
+        };
+        let _window_guard = LoopWindowGuard(hwnd);
+
+        let (tx, rx) = mpsc::channel::<LoopMsg<E>>();
+        let proxy = EventLoopProxy {
+            inner: ProxyInner {
+                tx,
+                hwnd: hwnd as isize,
+            },
+        };
+        let mut state = setup(proxy.clone());
+
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    LoopMsg::User(event) => handler(&mut state, event, &proxy),
+                    LoopMsg::Quit => return,
+                }
+            }
+            // SAFETY: standard Win32 message loop on the main thread.
+            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod event_loop {
+    use std::sync::mpsc;
+
+    use super::{EventLoopProxy, LoopMsg};
+
+    pub(super) struct ProxyInner<E: Send + 'static> {
+        tx: mpsc::Sender<LoopMsg<E>>,
+    }
+
+    impl<E: Send + 'static> Clone for ProxyInner<E> {
+        fn clone(&self) -> Self {
+            Self {
+                tx: self.tx.clone(),
+            }
+        }
+    }
+
+    impl<E: Send + 'static> ProxyInner<E> {
+        pub(super) fn send(&self, msg: LoopMsg<E>) {
+            let _ = self.tx.send(msg);
+        }
+    }
+
+    pub(super) fn run<E, S>(
+        _on_reopen: impl Fn(&EventLoopProxy<E>) + Send + Sync + 'static,
+        setup: impl FnOnce(EventLoopProxy<E>) -> S,
+        mut handler: impl FnMut(&mut S, E, &EventLoopProxy<E>),
+    ) where
+        E: Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<LoopMsg<E>>();
+        let proxy = EventLoopProxy {
+            inner: ProxyInner { tx },
+        };
+        let mut state = setup(proxy.clone());
+        while let Ok(item) = rx.recv() {
+            match item {
+                LoopMsg::User(event) => handler(&mut state, event, &proxy),
+                LoopMsg::Quit => break,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

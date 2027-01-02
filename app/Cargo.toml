@@ -11,6 +11,7 @@ name = "switch-hosts-lite"
 path = "src/main.rs"
 
 [dependencies]
+futures-channel.workspace = true
 gpui-kit.workspace = true
 switch-hosts-workbench.workspace = true
 

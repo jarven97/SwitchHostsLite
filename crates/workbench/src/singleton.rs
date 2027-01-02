@@ -16,6 +16,17 @@ pub struct InstanceGuard {
     _handle: HANDLE,
 }
 
+/// Active single-instance IPC listener. Dropping it unregisters the platform
+/// notification/socket/window cleanly.
+pub struct WatchGuard {
+    #[cfg(target_os = "macos")]
+    _inner: Option<macos::WatchGuard>,
+    #[cfg(target_os = "linux")]
+    _inner: Option<linux::WatchGuard>,
+    #[cfg(windows)]
+    _inner: Option<windows::WatchGuard>,
+}
+
 pub fn acquire() -> io::Result<Option<InstanceGuard>> {
     #[cfg(target_os = "macos")]
     {
@@ -31,13 +42,33 @@ pub fn acquire() -> io::Result<Option<InstanceGuard>> {
     }
 }
 
-pub fn watch(cx: &mut gpui_kit::App) {
+/// Start listening for wake (`on_show`) and graceful-exit (`on_quit`) signals
+/// from subsequent launches or installers. Must be called on the daemon's main
+/// thread so platform message queues/run loops receive the events.
+pub fn watch(
+    on_show: impl Fn() + Send + Sync + 'static,
+    on_quit: impl Fn() + Send + Sync + 'static,
+) -> WatchGuard {
     #[cfg(target_os = "macos")]
-    macos::watch(cx);
+    {
+        let _ = on_quit;
+        WatchGuard {
+            _inner: macos::watch(Box::new(on_show)),
+        }
+    }
     #[cfg(target_os = "linux")]
-    linux::watch(cx);
+    {
+        let _ = on_quit;
+        WatchGuard {
+            _inner: linux::watch(Box::new(on_show)),
+        }
+    }
     #[cfg(windows)]
-    windows::watch(cx);
+    {
+        WatchGuard {
+            _inner: windows::watch(std::sync::Arc::new(on_show), std::sync::Arc::new(on_quit)),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -48,8 +79,6 @@ mod macos {
     use std::os::unix::fs::OpenOptionsExt;
     use std::ptr;
     use std::time::Duration;
-
-    use gpui_kit::{App, AsyncApp, ForegroundExecutor};
 
     use super::InstanceGuard;
 
@@ -102,8 +131,30 @@ mod macos {
     }
 
     struct Observer {
-        app: AsyncApp,
-        executor: ForegroundExecutor,
+        on_show: Box<dyn Fn() + Send + Sync>,
+    }
+
+    pub(super) struct WatchGuard {
+        center: CFNotificationCenterRef,
+        observer: *mut Observer,
+        name: CFStringRef,
+    }
+
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            // SAFETY: unregister before freeing the observer and notification
+            // name; neither may be used by the notification center afterwards.
+            unsafe {
+                CFNotificationCenterRemoveObserver(
+                    self.center,
+                    self.observer.cast(),
+                    self.name,
+                    ptr::null(),
+                );
+                drop(Box::from_raw(self.observer));
+                CFRelease(self.name);
+            }
+        }
     }
 
     pub(super) fn acquire() -> io::Result<Option<InstanceGuard>> {
@@ -159,43 +210,32 @@ mod macos {
         }
     }
 
-    pub(super) fn watch(cx: &mut App) {
-        let Some(name) = notification_name() else {
-            return;
-        };
+    pub(super) fn watch(on_show: Box<dyn Fn() + Send + Sync>) -> Option<WatchGuard> {
+        let name = notification_name()?;
         // SAFETY: the distributed center is process-wide and never released.
         let center = unsafe { CFNotificationCenterGetDistributedCenter() };
-        let observer = Box::into_raw(Box::new(Observer {
-            app: cx.to_async(),
-            executor: cx.foreground_executor().clone(),
-        }));
-        // SAFETY: the observer lives until on_app_quit unregisters it, and the
-        // name stays alive until after removal. DeliverImmediately is enum 4.
+        let observer = Box::into_raw(Box::new(Observer { on_show }));
+        // SAFETY: the observer lives until WatchGuard::drop unregisters it, and
+        // the name stays alive until after removal. DeliverImmediately is enum 4.
         unsafe {
             CFNotificationCenterAddObserver(
                 center,
                 observer.cast(),
-                on_show,
+                on_show_callback,
                 name,
                 ptr::null(),
                 4,
             );
         }
         let _ = std::fs::write(crate::store::data_dir().join(LOCK_FILE), READY_MARKER);
-        cx.on_app_quit(move |_| {
-            // SAFETY: unregister before freeing the observer and notification
-            // name; neither may be used by the notification center afterwards.
-            unsafe {
-                CFNotificationCenterRemoveObserver(center, observer.cast(), name, ptr::null());
-                drop(Box::from_raw(observer));
-                CFRelease(name);
-            }
-            async {}
+        Some(WatchGuard {
+            center,
+            observer,
+            name,
         })
-        .detach();
     }
 
-    unsafe extern "C" fn on_show(
+    unsafe extern "C" fn on_show_callback(
         _center: CFNotificationCenterRef,
         observer: *const c_void,
         _name: CFStringRef,
@@ -205,16 +245,10 @@ mod macos {
         if observer.is_null() {
             return;
         }
-        // SAFETY: watch keeps this allocation alive until it unregisters the
-        // callback in on_app_quit.
+        // SAFETY: WatchGuard keeps this allocation alive until it unregisters
+        // the callback on drop.
         let observer = unsafe { &*(observer as *const Observer) };
-        let app = observer.app.clone();
-        observer
-            .executor
-            .spawn(async move {
-                app.update(crate::tray::show);
-            })
-            .detach();
+        (observer.on_show)();
     }
 }
 
@@ -229,14 +263,25 @@ mod linux {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use gpui_kit::App;
-
     use super::InstanceGuard;
 
     const LOCK_FILE: &str = "instance.lock";
     const SOCKET_FILE: &str = "instance.sock";
     const WAKE_ATTEMPTS: u32 = 20;
     const WAKE_INTERVAL: Duration = Duration::from_millis(50);
+
+    pub(super) struct WatchGuard {
+        stop: Arc<AtomicBool>,
+        sock: PathBuf,
+    }
+
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = UnixStream::connect(&self.sock);
+            let _ = std::fs::remove_file(&self.sock);
+        }
+    }
 
     fn socket_dir() -> PathBuf {
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
@@ -286,44 +331,27 @@ mod linux {
         }
     }
 
-    pub(super) fn watch(cx: &mut App) {
+    pub(super) fn watch(on_show: Box<dyn Fn() + Send + Sync>) -> Option<WatchGuard> {
         let sock_dir = socket_dir();
-        if std::fs::create_dir_all(&sock_dir).is_err() {
-            return;
-        }
+        std::fs::create_dir_all(&sock_dir).ok()?;
         let _ = std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700));
         let sock = sock_dir.join(SOCKET_FILE);
         let _ = std::fs::remove_file(&sock);
-        let Ok(listener) = UnixListener::bind(&sock) else {
-            return;
-        };
+        let listener = UnixListener::bind(&sock).ok()?;
         let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
-        cx.spawn(async move |cx| {
-            while rx.recv().await.is_ok() {
-                cx.update(crate::tray::show);
-            }
-        })
-        .detach();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if thread_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if stream.is_ok() && tx.unbounded_send(()).is_err() {
-                    break;
+                if stream.is_ok() {
+                    on_show();
                 }
             }
         });
-        cx.on_app_quit(move |_| {
-            stop.store(true, Ordering::Relaxed);
-            let _ = UnixStream::connect(&sock);
-            let _ = std::fs::remove_file(&sock);
-            async {}
-        })
-        .detach();
+        Some(WatchGuard { stop, sock })
     }
 }
 
@@ -332,9 +360,9 @@ mod windows {
     use std::cell::RefCell;
     use std::io;
     use std::ptr;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gpui_kit::{App, AsyncApp, ForegroundExecutor};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, SetLastError,
         WPARAM,
@@ -342,8 +370,8 @@ mod windows {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, HWND_MESSAGE,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, HWND_MESSAGE, PostMessageW,
+        RegisterClassW, RegisterWindowMessageW, WNDCLASSW,
     };
 
     use super::InstanceGuard;
@@ -359,9 +387,11 @@ mod windows {
     const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
     const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 
+    type Callback = Arc<dyn Fn() + Send + Sync>;
+
     struct WatchState {
-        app: AsyncApp,
-        executor: ForegroundExecutor,
+        on_show: Callback,
+        on_quit: Callback,
         show_msg: u32,
         quit_msg: u32,
     }
@@ -369,6 +399,21 @@ mod windows {
     thread_local! {
         static STATE: RefCell<Option<WatchState>> = const { RefCell::new(None) };
         static IPC_HWND: RefCell<HWND> = const { RefCell::new(ptr::null_mut()) };
+    }
+
+    pub(super) struct WatchGuard;
+
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            STATE.with(|s| *s.borrow_mut() = None);
+            IPC_HWND.with(|h| {
+                let hwnd = h.replace(ptr::null_mut());
+                if !hwnd.is_null() {
+                    // SAFETY: `hwnd` was created on this thread in `watch`.
+                    unsafe { DestroyWindow(hwnd) };
+                }
+            });
+        }
     }
 
     impl Drop for InstanceGuard {
@@ -412,7 +457,8 @@ mod windows {
             // SAFETY: both strings stay alive for the call, and the returned
             // handle is only passed back to PostMessageW.
             unsafe {
-                let tray = FindWindowExW(HWND_MESSAGE, ptr::null_mut(), class.as_ptr(), title.as_ptr());
+                let tray =
+                    FindWindowExW(HWND_MESSAGE, ptr::null_mut(), class.as_ptr(), title.as_ptr());
                 if !tray.is_null() {
                     PostMessageW(tray, message, 0, 0);
                     return;
@@ -425,7 +471,7 @@ mod windows {
         }
     }
 
-    pub(super) fn watch(cx: &mut App) {
+    pub(super) fn watch(on_show: Callback, on_quit: Callback) -> Option<WatchGuard> {
         let class = wide(CLASS);
         let title = wide(TITLE);
         // SAFETY: every wide string outlives the calls and WNDCLASSW is zeroed
@@ -452,32 +498,21 @@ mod windows {
                 ptr::null(),
             );
             if hwnd.is_null() {
-                return;
+                return None;
             }
             let show_msg = RegisterWindowMessageW(wide(SHOW_MESSAGE).as_ptr());
             let quit_msg = RegisterWindowMessageW(wide(QUIT_MESSAGE).as_ptr());
             STATE.with(|s| {
                 *s.borrow_mut() = Some(WatchState {
-                    app: cx.to_async(),
-                    executor: cx.foreground_executor().clone(),
+                    on_show,
+                    on_quit,
                     show_msg,
                     quit_msg,
                 });
             });
             IPC_HWND.with(|h| *h.borrow_mut() = hwnd);
         }
-        cx.on_app_quit(|_| {
-            STATE.with(|s| *s.borrow_mut() = None);
-            IPC_HWND.with(|h| {
-                let hwnd = h.replace(ptr::null_mut());
-                if !hwnd.is_null() {
-                    // SAFETY: `hwnd` was created on this thread in `watch`.
-                    unsafe { DestroyWindow(hwnd) };
-                }
-            });
-            async {}
-        })
-        .detach();
+        Some(WatchGuard)
     }
 
     unsafe extern "system" fn wndproc(
@@ -486,27 +521,19 @@ mod windows {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let dispatch = STATE.with(|s| {
+        let callback = STATE.with(|s| {
             let state = s.borrow();
             let state = state.as_ref()?;
             if msg != 0 && msg == state.show_msg {
-                return Some((true, state.app.clone(), state.executor.clone()));
+                return Some(Arc::clone(&state.on_show));
             }
             if msg != 0 && msg == state.quit_msg {
-                return Some((false, state.app.clone(), state.executor.clone()));
+                return Some(Arc::clone(&state.on_quit));
             }
             None
         });
-        if let Some((is_show, app, executor)) = dispatch {
-            executor
-                .spawn(async move {
-                    if is_show {
-                        app.update(crate::tray::show);
-                    } else {
-                        app.update(|cx| cx.quit());
-                    }
-                })
-                .detach();
+        if let Some(callback) = callback {
+            callback();
             return 0;
         }
         // SAFETY: unhandled messages go to the default window procedure.

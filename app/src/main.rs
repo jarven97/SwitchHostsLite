@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod daemon;
+
+use std::io::BufRead as _;
+
 #[cfg(target_os = "macos")]
 use gpui_kit::component::TITLE_BAR_HEIGHT;
 use gpui_kit::component::TitleBar;
@@ -16,23 +20,22 @@ fn main() {
         updater::run_update_installer_helper();
     }
 
-    let _instance = match singleton::acquire() {
-        Ok(Some(instance)) => instance,
-        Ok(None) => return,
-        Err(err) => {
-            eprintln!("failed to acquire app instance lock: {err:#}");
-            std::process::exit(1);
-        }
-    };
+    if daemon::is_ui_mode() {
+        run_ui();
+    } else {
+        daemon::run();
+    }
+}
 
+fn run_ui() {
     let application = gpui_kit::application().with_assets(AppAssets);
-    // Reopening from the Dock recreates or focuses the main window.
     #[cfg(target_os = "macos")]
-    application.on_reopen(tray::show);
+    application.on_reopen(activate_main_window);
     application.run(|cx| {
-        // Keep the process alive when the last window is destroyed; `on_window_closed`
-        // decides whether to stay resident in the system tray or quit.
-        cx.set_quit_mode(QuitMode::Explicit);
+        // Closing the last window exits the `--ui` process completely so the OS
+        // reclaims all Metal/GPU/CoreText/AppKit memory while the lightweight
+        // tray daemon stays resident.
+        cx.set_quit_mode(QuitMode::LastWindowClosed);
         // Before any text is laid out; see `register_mono_font`.
         #[cfg(target_os = "macos")]
         macos::register_mono_font(cx);
@@ -40,49 +43,56 @@ fn main() {
             std::sync::Arc::new(backend::DesktopBackend);
         gpui_kit::init(cx);
         app::init(std::sync::Arc::clone(&backend), cx);
-        singleton::watch(cx);
-        // Started by the login item with "start in tray" on: skip creating the
-        // main window at startup and, on macOS, drop the Dock tile from the start.
-        let start_hidden = tray::initially_hidden(
-            autostart::launched_from_login(),
-            settings::Settings::global(cx).start_in_tray,
-        );
-        #[cfg(target_os = "macos")]
-        if start_hidden {
-            tray::enter_accessory();
-        }
         #[cfg(all(target_os = "macos", debug_assertions))]
         macos::set_dock_icon();
         app::bind_keys(cx);
-        browser::clean_stale(&std::env::temp_dir());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx, _| {
-            if !cx.windows().is_empty() {
-                return;
-            }
-            if tray::is_available(cx) {
-                #[cfg(target_os = "macos")]
-                tray::enter_accessory();
-                return;
-            }
+        cx.on_action(|_: &Quit, cx| {
+            daemon::emit_ui_event(daemon::UiToDaemon::QuitAll);
             cx.quit();
-        })
-        .detach();
-
-        let open_backend = std::sync::Arc::clone(&backend);
-        tray::init(cx, move |cx| {
-            open_main_window(std::sync::Arc::clone(&open_backend), cx);
         });
 
-        if !start_hidden {
-            open_main_window(std::sync::Arc::clone(&backend), cx);
-            cx.activate(true);
-        }
+        watch_daemon_commands(cx);
+        open_main_window(std::sync::Arc::clone(&backend), cx);
+        cx.activate(true);
         updater::init(cx);
     });
+}
+
+fn watch_daemon_commands(cx: &mut App) {
+    let (tx, mut rx) = futures_channel::mpsc::unbounded::<daemon::DaemonToUi>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let Some(command) = daemon::DaemonToUi::parse(&line) else {
+                continue;
+            };
+            if tx.unbounded_send(command).is_err() {
+                break;
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(command) = rx.recv().await {
+            cx.update(|cx| match command {
+                daemon::DaemonToUi::Activate => activate_main_window(cx),
+                daemon::DaemonToUi::Quit => cx.quit(),
+            });
+        }
+    })
+    .detach();
+}
+
+fn activate_main_window(cx: &mut App) {
+    if let Some(handle) = cx.windows().into_iter().next() {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+    cx.activate(true);
 }
 
 fn open_main_window(backend: std::sync::Arc<dyn backend::WorkbenchBackend>, cx: &mut App) {
@@ -106,11 +116,18 @@ fn open_main_window(backend: std::sync::Arc<dyn backend::WorkbenchBackend>, cx: 
         show: true,
         ..TitleBar::window_options()
     };
+    let host_options = app::HostOptions {
+        on_locale_change: Some(std::rc::Rc::new(|locale, _| {
+            app::apply_locale_direct(locale);
+            daemon::emit_ui_event(daemon::UiToDaemon::RefreshTray);
+        })),
+        ..Default::default()
+    };
     gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             app::SwitchHostsApp::new_with_backend(
                 std::sync::Arc::clone(&backend),
-                app::HostOptions::default(),
+                host_options.clone(),
                 window,
                 cx,
             )

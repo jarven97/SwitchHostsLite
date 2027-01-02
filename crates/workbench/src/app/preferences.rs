@@ -60,8 +60,6 @@ impl HostOptions {
             on_locale_change(locale, cx);
         } else {
             apply_locale_direct(locale);
-            #[cfg(not(target_family = "wasm"))]
-            crate::tray::refresh(cx);
         }
         cx.refresh_windows();
     }
